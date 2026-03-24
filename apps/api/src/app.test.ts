@@ -1,12 +1,32 @@
-import { describe, expect, it } from 'vitest'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp } from './app.js'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
+import { SkillRegistry } from './skill-registry.js'
+import { SkillsService } from './skills-service.js'
+import { McpRegistry } from './mcp-registry.js'
+import { runMockAgentTurn } from './mock-agent.js'
+import { resolvePermissionDecision } from './permissions.js'
+import type { SsePayload } from './hub.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const catalogPath = path.join(__dirname, '../fixtures/skills-catalog')
 
 const hdr = (user: string) => ({
   'X-User-Id': user,
   'X-Request-Id': 'test-req-1',
 })
+
+function makeSystem() {
+  const store = new SessionStore()
+  const hub = new SessionSseHub()
+  const skills = new SkillsService(new SkillRegistry(), catalogPath)
+  const mcp = new McpRegistry()
+  const app = createApp(store, hub, skills, mcp)
+  return { store, hub, skills, mcp, app }
+}
 
 async function pollUntil(
   fn: () => Promise<boolean>,
@@ -24,9 +44,7 @@ async function pollUntil(
 
 describe('M1 API', () => {
   it('creates session, lists, isolates users, sandbox binding', async () => {
-    const store = new SessionStore()
-    const hub = new SessionSseHub()
-    const app = createApp(store, hub)
+    const { app } = makeSystem()
 
     const sb = await app.request('/api/v1/me/sandbox', { headers: hdr('u1') })
     expect(sb.status).toBe(200)
@@ -53,9 +71,7 @@ describe('M1 API', () => {
   })
 
   it('POST message returns 202; assistant persisted after mock stream', async () => {
-    const store = new SessionStore()
-    const hub = new SessionSseHub()
-    const app = createApp(store, hub)
+    const { app } = makeSystem()
 
     const create = await app.request('/api/v1/sessions', {
       method: 'POST',
@@ -84,7 +100,7 @@ describe('M1 API', () => {
   })
 
   it('Bearer mock- user id', async () => {
-    const app = createApp(new SessionStore(), new SessionSseHub())
+    const { app } = makeSystem()
     const res = await app.request('/api/v1/me/sandbox', {
       headers: { Authorization: 'Bearer mock-bob', 'X-Request-Id': 'r2' },
     })
@@ -93,7 +109,7 @@ describe('M1 API', () => {
   })
 
   it('soft-deletes session', async () => {
-    const app = createApp(new SessionStore(), new SessionSseHub())
+    const { app } = makeSystem()
     const create = await app.request('/api/v1/sessions', {
       method: 'POST',
       headers: { ...hdr('d1'), 'Content-Type': 'application/json' },
@@ -109,5 +125,125 @@ describe('M1 API', () => {
 
     const get = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('d1') })
     expect(get.status).toBe(404)
+  })
+})
+
+describe('M2 skills + MCP', () => {
+  it('lists catalog, installs, syncs, uninstalls; agents_md updates', async () => {
+    const { app } = makeSystem()
+
+    const cat = await app.request('/api/v1/skills/catalog', { headers: hdr('u1') })
+    expect(cat.status).toBe(200)
+    const catJson = (await cat.json()) as { catalog: { skill_ref: string }[] }
+    expect(catJson.catalog.some((c) => c.skill_ref === 'demo-skill')).toBe(true)
+
+    const empty = await app.request('/api/v1/skills', { headers: hdr('u1') })
+    const emptyJson = (await empty.json()) as { installed: unknown[]; agents_md: string }
+    expect(emptyJson.installed.length).toBe(0)
+
+    const ins = await app.request('/api/v1/skills/install', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_ref: 'demo-skill' }),
+    })
+    expect(ins.status).toBe(200)
+    const insJson = (await ins.json()) as { agents_md: string; skill: { skill_id: string } }
+    expect(insJson.agents_md).toContain('demo-skill')
+
+    const syn = await app.request('/api/v1/skills/sync', {
+      method: 'POST',
+      headers: hdr('u1'),
+    })
+    expect(syn.status).toBe(200)
+    const synJson = (await syn.json()) as { synced: number; skill_versions: Record<string, string> }
+    expect(synJson.synced).toBe(1)
+    expect(synJson.skill_versions['demo-skill']).toMatch(/0\.0\.\d+/)
+
+    const del = await app.request(`/api/v1/skills/${insJson.skill.skill_id}`, {
+      method: 'DELETE',
+      headers: hdr('u1'),
+    })
+    expect(del.status).toBe(200)
+  })
+
+  it('MCP register list delete', async () => {
+    const { app } = makeSystem()
+    const post = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 't1', url: 'http://mcp.local/sse' }),
+    })
+    expect(post.status).toBe(201)
+    const { server } = (await post.json()) as { server: { id: string } }
+
+    const list = await app.request('/api/v1/mcp/servers', { headers: hdr('u1') })
+    const listJson = (await list.json()) as { servers: { id: string }[] }
+    expect(listJson.servers.some((s) => s.id === server.id)).toBe(true)
+
+    const rm = await app.request(`/api/v1/mcp/servers/${server.id}`, {
+      method: 'DELETE',
+      headers: hdr('u1'),
+    })
+    expect(rm.status).toBe(204)
+  })
+})
+
+describe('M2 permission + mock agent', () => {
+  beforeEach(() => {
+    vi.stubEnv('PERMISSION_TIMEOUT_MS', '800')
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('resolves permission.request so assistant message completes', async () => {
+    const { hub, app } = makeSystem()
+    const cap: SsePayload[] = []
+    hub.subscribe('sid', (p) => cap.push(p))
+
+    const turn = runMockAgentTurn(hub, 'sid', 'hi [perm]', 'trace-full', 'sandbox-z')
+    await pollUntil(async () => cap.some((e) => e.event === 'permission.request'))
+    const pr = cap.find((e) => e.event === 'permission.request')!
+    const rid = (pr.data as { request_id: string }).request_id
+    expect(resolvePermissionDecision(rid, true)).toBe(true)
+    await turn
+
+    expect(cap.some((e) => e.event === 'permission.resolved')).toBe(true)
+    expect(cap.some((e) => e.event === 'message.done')).toBe(true)
+  })
+
+  it('POST /permissions/resolve completes session-bound flow', async () => {
+    const { app, hub } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    const { session_id } = (await create.json()) as { session_id: string }
+
+    const cap: SsePayload[] = []
+    hub.subscribe(session_id, (p) => cap.push(p))
+
+    void app.request(`/api/v1/sessions/${session_id}/messages`, {
+      method: 'POST',
+      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'p [perm]' }),
+    })
+
+    await pollUntil(async () => cap.some((e) => e.event === 'permission.request'))
+    const rid = (cap.find((e) => e.event === 'permission.request')!.data as { request_id: string }).request_id
+
+    const res = await app.request(`/api/v1/sessions/${session_id}/permissions/resolve`, {
+      method: 'POST',
+      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: rid, allow: true }),
+    })
+    expect(res.status).toBe(200)
+
+    await pollUntil(async () => {
+      const detail = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('perm-user') })
+      const j = (await detail.json()) as { messages: { role: string }[] }
+      return j.messages.filter((m) => m.role === 'assistant').length >= 1
+    })
   })
 })

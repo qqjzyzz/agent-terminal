@@ -4,13 +4,18 @@ import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { runMockAgentTurn } from './mock-agent.js'
+import type { SkillsService } from './skills-service.js'
+import type { McpRegistry } from './mcp-registry.js'
+import { resolvePermissionDecision } from './permissions.js'
 
 export type AppVariables = {
   traceId: string
   userId: string
 }
 
-export function createApp(store: SessionStore, hub: SessionSseHub) {
+const HEARTBEAT_MS = 15_000
+
+export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry) {
   const app = new Hono<{ Variables: AppVariables }>()
 
   app.use(
@@ -59,6 +64,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
         sandbox_id: session.sandbox_id,
         title: session.title,
         created_at: session.created_at,
+        trace_id: c.get('traceId'),
       },
       201,
     )
@@ -72,7 +78,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
       created_at: s.created_at,
       sandbox_id: s.sandbox_id,
     }))
-    return c.json({ sessions: list })
+    return c.json({ sessions: list, trace_id: c.get('traceId') })
   })
 
   app.get('/api/v1/sessions/:id', (c) => {
@@ -92,6 +98,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
       sandbox_id: session.sandbox_id,
       created_at: session.created_at,
       messages,
+      trace_id: c.get('traceId'),
     })
   })
 
@@ -124,11 +131,48 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
     store.appendMessage(id, 'user', content)
 
     void (async () => {
-      const reply = await runMockAgentTurn(hub, id, content, traceId)
+      const reply = await runMockAgentTurn(hub, id, content, traceId, session.sandbox_id)
       store.appendMessage(id, 'assistant', reply)
     })()
 
-    return c.json({ accepted: true, trace_id: traceId }, 202)
+    return c.json(
+      {
+        accepted: true,
+        trace_id: traceId,
+        session_id: id,
+        sandbox_id: session.sandbox_id,
+        skill_versions: skills.skillVersions(session.sandbox_id),
+      },
+      202,
+    )
+  })
+
+  app.post('/api/v1/sessions/:id/permissions/resolve', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return err(c, 400, 'INVALID_BODY', 'invalid json')
+    }
+    const o = body as { request_id?: unknown; allow?: unknown }
+    if (typeof o.request_id !== 'string' || !o.request_id.trim()) {
+      return err(c, 400, 'INVALID_BODY', 'request_id required')
+    }
+    if (typeof o.allow !== 'boolean') {
+      return err(c, 400, 'INVALID_BODY', 'allow boolean required')
+    }
+    const ok = resolvePermissionDecision(o.request_id.trim(), o.allow)
+    if (!ok) return err(c, 404, 'NOT_FOUND', 'unknown or expired permission request')
+    return c.json({
+      ok: true,
+      trace_id: c.get('traceId'),
+      session_id: id,
+      sandbox_id: session.sandbox_id,
+    })
   })
 
   app.get('/api/v1/sessions/:id/events', async (c) => {
@@ -139,6 +183,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
 
     return streamSSE(c, async (stream) => {
+      const traceId = c.get('traceId')
       const unsub = hub.subscribe(id, async (payload) => {
         await stream.writeSSE({
           event: payload.event,
@@ -146,14 +191,32 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
         })
       })
 
+      const hb = setInterval(() => {
+        void stream.writeSSE({
+          event: 'heartbeat',
+          data: JSON.stringify({
+            ts: Date.now(),
+            trace_id: traceId,
+            session_id: id,
+            sandbox_id: session.sandbox_id,
+          }),
+        })
+      }, HEARTBEAT_MS)
+
       await stream.writeSSE({
         event: 'ready',
-        data: JSON.stringify({ session_id: id, trace_id: c.get('traceId') }),
+        data: JSON.stringify({
+          session_id: id,
+          sandbox_id: session.sandbox_id,
+          trace_id: traceId,
+          skill_versions: skills.skillVersions(session.sandbox_id),
+        }),
       })
 
       await new Promise<void>((resolve) => {
         c.req.raw.signal.addEventListener('abort', () => resolve(), { once: true })
       })
+      clearInterval(hb)
       unsub()
     })
   })
@@ -165,8 +228,107 @@ export function createApp(store: SessionStore, hub: SessionSseHub) {
       sandbox_id,
       status: 'ready',
       base_url: 'mock://sandbox',
-      note: 'M1 mock; replace with OPENCODE_PROXY_URL orchestration',
+      note: 'M2 mock sandbox; swap OPENCODE_PROXY_URL + OpenCodeClient later',
+      trace_id: c.get('traceId'),
     })
+  })
+
+  app.get('/api/v1/skills/catalog', async (c) => {
+    const catalog = await skills.listCatalog()
+    return c.json({ catalog, trace_id: c.get('traceId') })
+  })
+
+  app.get('/api/v1/skills', (c) => {
+    const userId = c.get('userId')
+    const sandbox_id = store.sandboxForUser(userId)
+    return c.json({
+      sandbox_id,
+      installed: skills.listInstalled(sandbox_id),
+      agents_md: skills.agentsMd(sandbox_id),
+      skill_versions: skills.skillVersions(sandbox_id),
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.post('/api/v1/skills/install', async (c) => {
+    const userId = c.get('userId')
+    const sandbox_id = store.sandboxForUser(userId)
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return err(c, 400, 'INVALID_BODY', 'invalid json')
+    }
+    const ref = (body as { skill_ref?: unknown }).skill_ref
+    if (typeof ref !== 'string' || !ref.trim()) {
+      return err(c, 400, 'INVALID_BODY', 'skill_ref required')
+    }
+    const result = await skills.install(sandbox_id, ref)
+    if ('error' in result) return err(c, 400, 'SKILL_INSTALL_FAILED', result.error)
+    return c.json({
+      skill: result.skill,
+      agents_md: result.agents_md,
+      skill_versions: skills.skillVersions(sandbox_id),
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.post('/api/v1/skills/sync', (c) => {
+    const userId = c.get('userId')
+    const sandbox_id = store.sandboxForUser(userId)
+    const { count, agents_md } = skills.sync(sandbox_id)
+    return c.json({
+      synced: count,
+      agents_md,
+      skill_versions: skills.skillVersions(sandbox_id),
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.delete('/api/v1/skills/:skillId', (c) => {
+    const userId = c.get('userId')
+    const sandbox_id = store.sandboxForUser(userId)
+    const skillId = c.req.param('skillId')
+    const { ok, agents_md } = skills.uninstall(sandbox_id, skillId)
+    if (!ok) return err(c, 404, 'NOT_FOUND', 'skill not installed')
+    return c.json({
+      removed: skillId,
+      agents_md,
+      skill_versions: skills.skillVersions(sandbox_id),
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.get('/api/v1/mcp/servers', (c) => {
+    const userId = c.get('userId')
+    return c.json({ servers: mcp.list(userId), trace_id: c.get('traceId') })
+  })
+
+  app.post('/api/v1/mcp/servers', async (c) => {
+    const userId = c.get('userId')
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return err(c, 400, 'INVALID_BODY', 'invalid json')
+    }
+    const o = body as { name?: unknown; url?: unknown }
+    if (typeof o.name !== 'string' || !o.name.trim()) {
+      return err(c, 400, 'INVALID_BODY', 'name required')
+    }
+    if (typeof o.url !== 'string' || !o.url.trim()) {
+      return err(c, 400, 'INVALID_BODY', 'url required')
+    }
+    const row = mcp.add(userId, o.name, o.url)
+    return c.json({ server: row, trace_id: c.get('traceId') }, 201)
+  })
+
+  app.delete('/api/v1/mcp/servers/:id', (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const ok = mcp.remove(userId, id)
+    if (!ok) return err(c, 404, 'NOT_FOUND', 'mcp server not found')
+    return c.body(null, 204)
   })
 
   return app

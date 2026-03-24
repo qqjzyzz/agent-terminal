@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 
 export type SsePayload = { event: string; data: Record<string, unknown> }
 
-/** Per-session fan-out for SSE (M1 mock; not production-scale). */
+/** Per-session fan-out for SSE (M2 mock EventBus; swap for Redis/NATS when scaling). */
 export class SessionSseHub {
   private emitters = new Map<string, EventEmitter>()
 

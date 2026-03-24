@@ -5,6 +5,17 @@ const DEV_USER = 'dev-user'
 
 type SessionRow = { session_id: string; title: string; created_at: string; sandbox_id: string }
 type MessageRow = { message_id: string; role: string; content: string; created_at: string }
+type CatalogRow = { skill_ref: string; name: string; description: string }
+type InstalledSkill = {
+  skill_id: string
+  name: string
+  source_ref: string
+  installed_at: string
+  last_synced_at: string
+  version: string
+}
+type McpRow = { id: string; name: string; url: string; created_at: string }
+type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
 
 function apiHeaders(): HeadersInit {
   return {
@@ -19,8 +30,16 @@ export function App() {
   const [messages, setMessages] = useState<MessageRow[]>([])
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState('')
-  const [sandbox, setSandbox] = useState<string>('')
+  const [sandbox, setSandbox] = useState('')
   const [status, setStatus] = useState('')
+  const [catalog, setCatalog] = useState<CatalogRow[]>([])
+  const [installRef, setInstallRef] = useState('')
+  const [installed, setInstalled] = useState<InstalledSkill[]>([])
+  const [agentsPreview, setAgentsPreview] = useState('')
+  const [mcpName, setMcpName] = useState('')
+  const [mcpUrl, setMcpUrl] = useState('')
+  const [mcpServers, setMcpServers] = useState<McpRow[]>([])
+  const [pendingPerm, setPendingPerm] = useState<PendingPerm | null>(null)
   const esRef = useRef<EventSource | null>(null)
 
   const refreshSessions = useCallback(async () => {
@@ -36,14 +55,35 @@ export function App() {
     setMessages(j.messages)
   }, [])
 
+  const refreshSkills = useCallback(async () => {
+    const [c, s] = await Promise.all([
+      fetch('/api/v1/skills/catalog', { headers: apiHeaders() }),
+      fetch('/api/v1/skills', { headers: apiHeaders() }),
+    ])
+    const cj = (await c.json()) as { catalog: CatalogRow[] }
+    const sj = (await s.json()) as { installed: InstalledSkill[]; agents_md: string }
+    setCatalog(cj.catalog)
+    setInstalled(sj.installed)
+    setAgentsPreview(sj.agents_md.slice(0, 400) + (sj.agents_md.length > 400 ? '…' : ''))
+    setInstallRef((prev) => prev || cj.catalog[0]?.skill_ref || '')
+  }, [])
+
+  const refreshMcp = useCallback(async () => {
+    const r = await fetch('/api/v1/mcp/servers', { headers: apiHeaders() })
+    const j = (await r.json()) as { servers: McpRow[] }
+    setMcpServers(j.servers)
+  }, [])
+
   useEffect(() => {
     void (async () => {
       const r = await fetch('/api/v1/me/sandbox', { headers: apiHeaders() })
-      const j = (await r.json()) as { sandbox_id: string; status: string }
+      const j = (await r.json()) as { sandbox_id: string; status: string; note?: string }
       setSandbox(`${j.sandbox_id} (${j.status})`)
     })()
     void refreshSessions()
-  }, [refreshSessions])
+    void refreshSkills()
+    void refreshMcp()
+  }, [refreshSessions, refreshSkills, refreshMcp])
 
   useEffect(() => {
     if (!activeId) return
@@ -54,6 +94,9 @@ export function App() {
     esRef.current = es
 
     es.addEventListener('ready', () => setStatus('SSE 已连接'))
+    es.addEventListener('heartbeat', () => {
+      /* keep-alive; optional: update debug */
+    })
     es.addEventListener('message.delta', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as { delta?: string }
@@ -65,6 +108,36 @@ export function App() {
     es.addEventListener('message.done', () => {
       void loadSession(activeId)
       setStreaming('')
+    })
+    es.addEventListener('permission.request', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          request_id: string
+          tool_name: string
+          reason: string
+        }
+        setPendingPerm({
+          request_id: data.request_id,
+          tool_name: data.tool_name,
+          reason: data.reason,
+          session_id: activeId,
+        })
+        setStatus('等待工具权限确认')
+      } catch {
+        /* ignore */
+      }
+    })
+    es.addEventListener('permission.resolved', () => {
+      setPendingPerm(null)
+      setStatus('权限已处理，继续流式输出…')
+    })
+    es.addEventListener('agent.error', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as { code?: string; message?: string }
+        if (data.code === 'PERMISSION_DENIED') setStatus(data.message ?? '权限拒绝')
+      } catch {
+        /* ignore */
+      }
     })
     es.onerror = () => setStatus('SSE 断开，请刷新或重选会话')
 
@@ -116,13 +189,118 @@ export function App() {
       setStatus('发送失败')
       return
     }
+    const j = (await r.json()) as { skill_versions?: Record<string, string> }
+    const sv = j.skill_versions && Object.keys(j.skill_versions).length ? JSON.stringify(j.skill_versions) : ''
     await loadSession(activeId)
-    setStatus('已提交，等待流式回复…')
+    setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
   }
 
+  async function installSkill() {
+    if (!installRef.trim()) return
+    const r = await fetch('/api/v1/skills/install', {
+      method: 'POST',
+      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_ref: installRef.trim() }),
+    })
+    if (!r.ok) {
+      setStatus('技能安装失败')
+      return
+    }
+    await refreshSkills()
+    setStatus('技能已安装（模拟同步到沙箱）')
+  }
+
+  async function syncSkills() {
+    const r = await fetch('/api/v1/skills/sync', { method: 'POST', headers: apiHeaders() })
+    if (!r.ok) {
+      setStatus('同步失败')
+      return
+    }
+    await refreshSkills()
+    setStatus('技能已同步（mock 升补丁版本）')
+  }
+
+  async function uninstallSkill(id: string) {
+    await fetch(`/api/v1/skills/${id}`, { method: 'DELETE', headers: apiHeaders() })
+    await refreshSkills()
+    setStatus('已卸载技能')
+  }
+
+  async function addMcp() {
+    if (!mcpName.trim() || !mcpUrl.trim()) return
+    const r = await fetch('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: mcpName.trim(), url: mcpUrl.trim() }),
+    })
+    if (!r.ok) {
+      setStatus('MCP 登记失败')
+      return
+    }
+    setMcpName('')
+    setMcpUrl('')
+    await refreshMcp()
+    setStatus('MCP 已登记（内存 mock）')
+  }
+
+  async function removeMcp(id: string) {
+    await fetch(`/api/v1/mcp/servers/${id}`, { method: 'DELETE', headers: apiHeaders() })
+    await refreshMcp()
+  }
+
+  async function resolvePermission(allow: boolean) {
+    if (!pendingPerm) return
+    const r = await fetch(`/api/v1/sessions/${pendingPerm.session_id}/permissions/resolve`, {
+      method: 'POST',
+      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: pendingPerm.request_id, allow }),
+    })
+    if (!r.ok) setStatus('权限回写失败')
+    setPendingPerm(null)
+  }
+
+  const panelStyle = { fontSize: 12, display: 'flex', flexDirection: 'column' as const, gap: 6 }
+
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '240px 1fr', minHeight: '100vh' }}>
-      <aside style={{ borderRight: '1px solid #2a2f3a', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', minHeight: '100vh', position: 'relative' }}>
+      {pendingPerm && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 50,
+          }}
+        >
+          <div
+            style={{
+              background: '#1a1f2e',
+              border: '1px solid #2a2f3a',
+              borderRadius: 10,
+              padding: 20,
+              maxWidth: 420,
+            }}
+          >
+            <strong>工具权限确认</strong>
+            <p style={{ marginTop: 8, opacity: 0.9 }}>{pendingPerm.reason}</p>
+            <p style={{ fontSize: 11, opacity: 0.65 }}>
+              tool: {pendingPerm.tool_name} · id: {pendingPerm.request_id.slice(0, 8)}…
+            </p>
+            <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+              <button type="button" onClick={() => void resolvePermission(true)}>
+                允许
+              </button>
+              <button type="button" onClick={() => void resolvePermission(false)}>
+                拒绝
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <aside style={{ borderRight: '1px solid #2a2f3a', padding: 12, display: 'flex', flexDirection: 'column', gap: 10, overflow: 'auto' }}>
         <strong>Agent Terminal</strong>
         <span style={{ fontSize: 12, opacity: 0.75 }}>沙箱: {sandbox || '…'}</span>
         <button type="button" onClick={() => void createSession()}>
@@ -131,7 +309,7 @@ export function App() {
         <button type="button" onClick={() => void refreshSessions()}>
           刷新列表
         </button>
-        <ul style={{ listStyle: 'none', padding: 0, margin: 0, overflow: 'auto', flex: 1 }}>
+        <ul style={{ listStyle: 'none', padding: 0, margin: 0, overflow: 'auto', maxHeight: 220 }}>
           {sessions.map((s) => (
             <li
               key={s.session_id}
@@ -164,9 +342,86 @@ export function App() {
             </li>
           ))}
         </ul>
+
+        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+        <strong style={{ fontSize: 13 }}>技能（M2 mock）</strong>
+        <div style={panelStyle}>
+          <label>
+            目录
+            <select
+              value={installRef}
+              onChange={(e) => setInstallRef(e.target.value)}
+              style={{ width: '100%', marginTop: 4, background: '#0f1117', color: 'inherit', border: '1px solid #2a2f3a' }}
+            >
+              {catalog.map((c) => (
+                <option key={c.skill_ref} value={c.skill_ref}>
+                  {c.name} ({c.skill_ref})
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" onClick={() => void installSkill()}>
+            安装
+          </button>
+          <button type="button" onClick={() => void syncSkills()}>
+            同步全部
+          </button>
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+            {installed.map((s) => (
+              <li key={s.skill_id} style={{ display: 'flex', justifyContent: 'space-between', gap: 4, marginBottom: 4 }}>
+                <span>
+                  {s.name} v{s.version}
+                </span>
+                <button type="button" style={{ fontSize: 11 }} onClick={() => void uninstallSkill(s.skill_id)}>
+                  卸
+                </button>
+              </li>
+            ))}
+          </ul>
+          {agentsPreview && (
+            <details style={{ opacity: 0.85 }}>
+              <summary>AGENTS.md 预览</summary>
+              <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, marginTop: 6 }}>{agentsPreview}</pre>
+            </details>
+          )}
+        </div>
+
+        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+        <strong style={{ fontSize: 13 }}>MCP 登记</strong>
+        <div style={panelStyle}>
+          <input
+            placeholder="名称"
+            value={mcpName}
+            onChange={(e) => setMcpName(e.target.value)}
+            style={{ padding: 6, borderRadius: 4, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
+          />
+          <input
+            placeholder="URL"
+            value={mcpUrl}
+            onChange={(e) => setMcpUrl(e.target.value)}
+            style={{ padding: 6, borderRadius: 4, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
+          />
+          <button type="button" onClick={() => void addMcp()}>
+            添加
+          </button>
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+            {mcpServers.map((s) => (
+              <li key={s.id} style={{ marginBottom: 4 }}>
+                <div>{s.name}</div>
+                <div style={{ fontSize: 10, opacity: 0.7 }}>{s.url}</div>
+                <button type="button" style={{ fontSize: 11 }} onClick={() => void removeMcp(s.id)}>
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       </aside>
       <main style={{ display: 'flex', flexDirection: 'column', padding: 16, gap: 12 }}>
         <header style={{ fontSize: 14, opacity: 0.85 }}>{status}</header>
+        <p style={{ fontSize: 12, opacity: 0.7, margin: 0 }}>
+          在消息中加入 <code>[perm]</code> 可触发权限确认弹窗（mock <code>permission.request</code> → POST <code>/permissions/resolve</code>）。
+        </p>
         <div
           style={{
             flex: 1,
@@ -177,7 +432,7 @@ export function App() {
             background: '#141821',
           }}
         >
-          {!activeId && <p>请选择或创建会话。M1 使用 mock 沙箱，未连接 opencode-dev。</p>}
+          {!activeId && <p>请选择或创建会话。后端为 M2 mock，技能源为本地 fixtures，可换 <code>SKILLS_LOCAL_CATALOG</code>。</p>}
           {messages.map((m) => (
             <div key={m.message_id} style={{ marginBottom: 12 }}>
               <div style={{ fontSize: 12, opacity: 0.6 }}>{m.role}</div>
