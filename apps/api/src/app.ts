@@ -4,6 +4,8 @@ import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { runMockAgentTurn } from './mock-agent.js'
+import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
+import { readOpencodeConfig, opencodeDeleteSession } from './opencode-client.js'
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
 import { resolvePermissionDecision } from './permissions.js'
@@ -105,6 +107,11 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   app.delete('/api/v1/sessions/:id', (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
+    const cfg = readOpencodeConfig()
+    const prev = store.getSession(id, userId)
+    if (cfg && prev?.opencode_session_id) {
+      void opencodeDeleteSession(cfg, prev.opencode_session_id).catch(() => {})
+    }
     const ok = store.softDeleteSession(id, userId)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'session not found')
     return c.body(null, 204)
@@ -130,8 +137,15 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
     store.appendMessage(id, 'user', content)
 
+    const oc = opencodeBackendEnabled()
+    const agentInput = oc
+      ? content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
+      : content
+
     void (async () => {
-      const reply = await runMockAgentTurn(hub, id, content, traceId, session.sandbox_id)
+      const reply = oc
+        ? await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id)
+        : await runMockAgentTurn(hub, id, content, traceId, session.sandbox_id)
       store.appendMessage(id, 'assistant', reply)
     })()
 
@@ -224,11 +238,16 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   app.get('/api/v1/me/sandbox', (c) => {
     const userId = c.get('userId')
     const sandbox_id = store.sandboxForUser(userId)
+    const oc = opencodeBackendEnabled()
+    const cfg = readOpencodeConfig()
     return c.json({
       sandbox_id,
-      status: 'ready',
-      base_url: 'mock://sandbox',
-      note: 'M2 mock sandbox; swap OPENCODE_PROXY_URL + OpenCodeClient later',
+      status: oc ? 'opencode' : 'ready',
+      base_url: oc && cfg ? cfg.baseUrl : 'mock://sandbox',
+      opencode_directory: oc && cfg ? cfg.directory : undefined,
+      note: oc
+        ? 'OpenCode 代理已启用：需本机运行 headless server（如 opencode serve），并配置模型提供方凭证。'
+        : 'M2 mock 沙箱；设置 OPENCODE_BASE_URL 与 OPENCODE_DIRECTORY 可切换真实 OpenCode。',
       trace_id: c.get('traceId'),
     })
   })

@@ -17,6 +17,8 @@ export interface Session {
   title: string
   created_at: string
   deleted: boolean
+  /** OpenCode headless session id when using OPENCODE_BASE_URL + OPENCODE_DIRECTORY */
+  opencode_session_id?: string
 }
 
 /** In-memory M1 store. Replace with DB + real sandbox orchestration later. */
@@ -64,6 +66,12 @@ export class SessionStore {
     if (!s || s.user_id !== userId) return false
     s.deleted = true
     return true
+  }
+
+  setOpencodeSessionId(sessionId: string, userId: string, opencodeSessionId: string): void {
+    const s = this.sessions.get(sessionId)
+    if (!s || s.deleted || s.user_id !== userId) return
+    s.opencode_session_id = opencodeSessionId
   }
 
   appendMessage(sessionId: string, role: MessageRole, content: string): Message {

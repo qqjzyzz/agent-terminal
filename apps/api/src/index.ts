@@ -19,6 +19,10 @@ const app = createApp(store, hub, skills, mcp)
 
 const port = Number(process.env.PORT) || 3000
 serve({ fetch: app.fetch, port }, (info) => {
+  const ocUrl = process.env.OPENCODE_BASE_URL?.trim()
+  const ocDir = process.env.OPENCODE_DIRECTORY?.trim()
   console.log(`api listening on http://localhost:${info.port}`)
   console.log(`skills catalog (mock): ${catalogRoot}`)
+  if (ocUrl && ocDir) console.log(`opencode proxy: ${ocUrl} (directory: ${ocDir})`)
+  else console.log('opencode proxy: off (set OPENCODE_BASE_URL + OPENCODE_DIRECTORY to enable)')
 })
