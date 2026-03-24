@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -164,6 +166,24 @@ describe('M2 skills + MCP', () => {
       headers: hdr('u1'),
     })
     expect(del.status).toBe(200)
+  })
+
+  it('writes AGENTS.md under workspace when OpenCode directory is configured', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'at-agents-'))
+    try {
+      const skills = new SkillsService(new SkillRegistry(), catalogPath, tmp)
+      await skills.install('sandbox-u1', 'demo-skill')
+      const md = await fs.readFile(path.join(tmp, 'AGENTS.md'), 'utf8')
+      expect(md).toContain('demo-skill')
+      const installed = await skills.listInstalled('sandbox-u1')
+      const row = installed.find((s) => s.source_ref === 'demo-skill')
+      expect(row).toBeTruthy()
+      await skills.uninstall('sandbox-u1', row!.skill_id)
+      const after = await fs.readFile(path.join(tmp, 'AGENTS.md'), 'utf8')
+      expect(after).not.toContain('demo-skill')
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
   })
 
   it('MCP register list delete', async () => {

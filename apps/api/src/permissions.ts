@@ -2,6 +2,11 @@ type Resolver = (allow: boolean) => void
 
 const pending = new Map<string, Resolver>()
 
+export function permissionTimeoutMs(): number {
+  const n = Number(process.env.PERMISSION_TIMEOUT_MS)
+  return Number.isFinite(n) && n > 0 ? n : 30_000
+}
+
 /** Bridges SSE `permission.request` ↔ POST `/permissions/resolve` (mock agent waits here). */
 export function waitForPermissionDecision(requestId: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {

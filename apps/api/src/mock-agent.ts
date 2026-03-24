@@ -1,13 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { SessionSseHub } from './hub.js'
-import { waitForPermissionDecision } from './permissions.js'
+import { permissionTimeoutMs, waitForPermissionDecision } from './permissions.js'
 
 const PERM_MARKER = '[perm]'
-
-function permissionTimeoutMs(): number {
-  const n = Number(process.env.PERMISSION_TIMEOUT_MS)
-  return Number.isFinite(n) && n > 0 ? n : 30_000
-}
 
 function auditBase(sessionId: string, sandboxId: string, traceId: string) {
   return {

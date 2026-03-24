@@ -16,6 +16,14 @@ export class SkillsService {
     private opencodeWorkspaceDir: string | null = null,
   ) {}
 
+  /** Writes `AGENTS.md` at workspace root when OpenCode directory is configured (dev doc §4.3). */
+  private async persistAgentsMd(sandboxId: string): Promise<void> {
+    if (!this.opencodeWorkspaceDir) return
+    const body = this.registry.agentsMdFor(sandboxId)
+    const p = path.join(this.opencodeWorkspaceDir, 'AGENTS.md')
+    await fs.writeFile(p, body, 'utf8')
+  }
+
   async listCatalog(): Promise<CatalogSkill[]> {
     const entries = await fs.readdir(this.catalogRoot, { withFileTypes: true }).catch(() => [] as import('node:fs').Dirent[])
     const out: CatalogSkill[] = []
@@ -77,6 +85,7 @@ export class SkillsService {
       await this.syncInstalledFromWorkspace(sandboxId)
       const skill = this.registry.list(sandboxId).find((s) => s.source_ref === ref)
       if (!skill) return { error: 'install copy failed' }
+      await this.persistAgentsMd(sandboxId)
       return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
     }
 
@@ -96,6 +105,7 @@ export class SkillsService {
       const dir = path.join(this.opencodeWorkspaceDir, '.claude/skills', dirName)
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
       await this.syncInstalledFromWorkspace(sandboxId)
+      await this.persistAgentsMd(sandboxId)
       return { ok: true, agents_md: this.registry.agentsMdFor(sandboxId) }
     }
     const ok = this.registry.remove(sandboxId, skillId)
@@ -105,6 +115,7 @@ export class SkillsService {
   async sync(sandboxId: string): Promise<{ count: number; agents_md: string }> {
     if (this.opencodeWorkspaceDir) {
       await this.syncInstalledFromWorkspace(sandboxId)
+      await this.persistAgentsMd(sandboxId)
       const count = this.registry.list(sandboxId).length
       return { count, agents_md: this.registry.agentsMdFor(sandboxId) }
     }

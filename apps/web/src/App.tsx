@@ -77,8 +77,17 @@ export function App() {
   useEffect(() => {
     void (async () => {
       const r = await fetch('/api/v1/me/sandbox', { headers: apiHeaders() })
-      const j = (await r.json()) as { sandbox_id: string; status: string; note?: string }
-      setSandbox(`${j.sandbox_id} (${j.status})`)
+      const j = (await r.json()) as {
+        sandbox_id: string
+        status: string
+        note?: string
+        opencode_reachable?: boolean
+        opencode_version?: string
+      }
+      let line = `${j.sandbox_id} (${j.status})`
+      if (j.opencode_version) line += ` · OpenCode ${j.opencode_version}`
+      if (j.status === 'opencode' && j.opencode_reachable === false) line += ' · 健康检查未通过'
+      setSandbox(line)
     })()
     void refreshSessions()
     void refreshSkills()

@@ -116,3 +116,42 @@ export async function opencodeSendMessage(
     throw new Error('opencode message: response is not JSON')
   }
 }
+
+/** OpenCode `GET /permission` pending item (camelCase JSON). */
+export type OpencodePermissionPending = {
+  id: string
+  sessionID: string
+  permission: string
+  patterns: string[]
+  metadata: Record<string, unknown>
+  always: string[]
+  tool?: { messageID: string; callID: string }
+}
+
+export async function opencodeGlobalHealth(
+  cfg: OpencodeClientConfig,
+): Promise<{ healthy: true; version: string } | null> {
+  try {
+    const res = await fetch(`${cfg.baseUrl}/global/health`, {
+      method: 'GET',
+      headers: headers(cfg, { Accept: 'application/json' }, false),
+    })
+    if (!res.ok) return null
+    return (await res.json()) as { healthy: true; version: string }
+  } catch {
+    return null
+  }
+}
+
+export async function opencodeListPendingPermissions(cfg: OpencodeClientConfig): Promise<OpencodePermissionPending[]> {
+  const rows = await opencodeJson<OpencodePermissionPending[]>(cfg, 'GET', '/permission')
+  return Array.isArray(rows) ? rows : []
+}
+
+export async function opencodePermissionReply(
+  cfg: OpencodeClientConfig,
+  requestId: string,
+  reply: 'once' | 'always' | 'reject',
+): Promise<void> {
+  await opencodeJson(cfg, 'POST', `/permission/${encodeURIComponent(requestId)}/reply`, { reply })
+}

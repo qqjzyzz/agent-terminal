@@ -2,10 +2,13 @@ import type { SessionSseHub } from './hub.js'
 import type { SessionStore } from './store.js'
 import {
   opencodeCreateSession,
+  opencodeListPendingPermissions,
   opencodeSendMessage,
   readOpencodeConfig,
   type OpencodeClientConfig,
+  type OpencodePermissionPending,
 } from './opencode-client.js'
+import { permissionTimeoutMs } from './permissions.js'
 
 const CHUNK = 32
 const CHUNK_MS = 12
@@ -52,6 +55,13 @@ async function resolveOcSessionId(
     ocLocks.set(terminalSessionId, p)
   }
   return p
+}
+
+function permissionReason(p: OpencodePermissionPending): string {
+  const d = p.metadata?.description
+  if (typeof d === 'string' && d.trim()) return d.trim().slice(0, 500)
+  const head = p.patterns.slice(0, 4).join(', ')
+  return `OpenCode 请求工具权限：${p.permission}${head ? `（${head}）` : ''}`
 }
 
 function extractAssistantText(body: unknown): string {
@@ -142,7 +152,42 @@ export async function runOpencodeAgentTurn(
   let reply = ''
   try {
     const ocId = await resolveOcSessionId(cfg, store, terminalSessionId, userId, session.title)
-    const body = await opencodeSendMessage(cfg, ocId, userText)
+
+    const seen = new Set<string>()
+    const timeoutMs = permissionTimeoutMs()
+    let timer: ReturnType<typeof setInterval> | null = null
+    const tick = async () => {
+      try {
+        const list = await opencodeListPendingPermissions(cfg)
+        for (const p of list) {
+          if (p.sessionID !== ocId) continue
+          if (seen.has(p.id)) continue
+          seen.add(p.id)
+          hub.publish(terminalSessionId, {
+            event: 'permission.request',
+            data: {
+              ...base,
+              request_id: p.id,
+              tool_name: p.permission,
+              reason: permissionReason(p),
+              timeout_ms: timeoutMs,
+            },
+          })
+        }
+      } catch {
+        /* transient list failures */
+      }
+    }
+    timer = setInterval(() => void tick(), 400)
+    void tick()
+
+    let body: unknown
+    try {
+      body = await opencodeSendMessage(cfg, ocId, userText)
+    } finally {
+      if (timer) clearInterval(timer)
+    }
+
     emitToolParts(hub, terminalSessionId, base, body)
     reply = extractAssistantText(body)
     if (!reply.trim()) {

@@ -5,7 +5,13 @@ import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { runMockAgentTurn } from './mock-agent.js'
 import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
-import { readOpencodeConfig, opencodeDeleteSession, opencodeCreateSession } from './opencode-client.js'
+import {
+  readOpencodeConfig,
+  opencodeDeleteSession,
+  opencodeCreateSession,
+  opencodeGlobalHealth,
+  opencodePermissionReply,
+} from './opencode-client.js'
 import { opencodeListSessionMessages } from './opencode-messages.js'
 import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
 import type { SkillsService } from './skills-service.js'
@@ -225,7 +231,17 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     if (typeof o.allow !== 'boolean') {
       return err(c, 400, 'INVALID_BODY', 'allow boolean required')
     }
-    const ok = resolvePermissionDecision(o.request_id.trim(), o.allow)
+    let ok = resolvePermissionDecision(o.request_id.trim(), o.allow)
+    const ocCfg = readOpencodeConfig()
+    if (!ok && ocCfg) {
+      try {
+        await opencodePermissionReply(ocCfg, o.request_id.trim(), o.allow ? 'once' : 'reject')
+        ok = true
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'PERMISSION_REPLY_FAILED', msg)
+      }
+    }
     if (!ok) return err(c, 404, 'NOT_FOUND', 'unknown or expired permission request')
     return c.json({
       ok: true,
@@ -281,18 +297,23 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     })
   })
 
-  app.get('/api/v1/me/sandbox', (c) => {
+  app.get('/api/v1/me/sandbox', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = store.sandboxForUser(userId)
     const oc = opencodeBackendEnabled()
     const cfg = readOpencodeConfig()
+    const health = oc && cfg ? await opencodeGlobalHealth(cfg) : null
     return c.json({
       sandbox_id,
       status: oc ? 'opencode' : 'ready',
       base_url: oc && cfg ? cfg.baseUrl : 'mock://sandbox',
       opencode_directory: oc && cfg ? cfg.directory : undefined,
+      opencode_reachable: health !== null,
+      opencode_version: health?.version,
       note: oc
-        ? 'OpenCode 代理已启用：需本机运行 headless server（如 opencode serve），并配置模型提供方凭证。'
+        ? health
+          ? 'OpenCode 已连通（/global/health）；请确认模型凭证与会话链路。'
+          : '已配置 OPENCODE_* 但无法访问 /global/health：请检查服务是否启动、地址与 Basic Auth。'
         : 'M2 mock 沙箱；设置 OPENCODE_BASE_URL 与 OPENCODE_DIRECTORY 可切换真实 OpenCode。',
       trace_id: c.get('traceId'),
     })
