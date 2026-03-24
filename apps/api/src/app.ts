@@ -5,7 +5,9 @@ import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { runMockAgentTurn } from './mock-agent.js'
 import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
-import { readOpencodeConfig, opencodeDeleteSession } from './opencode-client.js'
+import { readOpencodeConfig, opencodeDeleteSession, opencodeCreateSession } from './opencode-client.js'
+import { opencodeListSessionMessages } from './opencode-messages.js'
+import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
 import { resolvePermissionDecision } from './permissions.js'
@@ -59,6 +61,32 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     } catch {
       /* empty body */
     }
+    const cfg = readOpencodeConfig()
+    if (cfg) {
+      try {
+        const created = await opencodeCreateSession(cfg, title?.trim())
+        const session = store.createOcSession(
+          userId,
+          title?.trim() || created.title || '新会话',
+          created.id,
+          created.time?.created,
+        )
+        return c.json(
+          {
+            session_id: session.session_id,
+            sandbox_id: session.sandbox_id,
+            title: session.title,
+            created_at: session.created_at,
+            trace_id: c.get('traceId'),
+            message_source: 'opencode',
+          },
+          201,
+        )
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'OPENCODE_SESSION_FAILED', msg)
+      }
+    }
     const session = store.createSession(userId, title)
     return c.json(
       {
@@ -83,17 +111,30 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     return c.json({ sessions: list, trace_id: c.get('traceId') })
   })
 
-  app.get('/api/v1/sessions/:id', (c) => {
+  app.get('/api/v1/sessions/:id', async (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
     const session = store.getSession(id, userId)
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
-    const messages = store.getMessages(id).map((m) => ({
-      message_id: m.message_id,
-      role: m.role,
-      content: m.content,
-      created_at: m.created_at,
-    }))
+
+    let messages: { message_id: string; role: string; content: string; created_at: string }[]
+    if (store.isOpencodeMessages(session)) {
+      const cfg = readOpencodeConfig()
+      if (!cfg) return err(c, 503, 'OPENCODE_OFF', 'OpenCode not configured')
+      try {
+        messages = await opencodeListSessionMessages(cfg, session.session_id)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'OPENCODE_MESSAGES_FAILED', msg)
+      }
+    } else {
+      messages = store.getMessages(id).map((m) => ({
+        message_id: m.message_id,
+        role: m.role,
+        content: m.content,
+        created_at: m.created_at,
+      }))
+    }
     return c.json({
       session_id: session.session_id,
       title: session.title,
@@ -109,8 +150,9 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     const id = c.req.param('id')
     const cfg = readOpencodeConfig()
     const prev = store.getSession(id, userId)
-    if (cfg && prev?.opencode_session_id) {
-      void opencodeDeleteSession(cfg, prev.opencode_session_id).catch(() => {})
+    if (cfg && prev) {
+      const ocId = prev.message_source === 'opencode' ? prev.session_id : prev.opencode_session_id
+      if (ocId) void opencodeDeleteSession(cfg, ocId).catch(() => {})
     }
     const ok = store.softDeleteSession(id, userId)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'session not found')
@@ -135,7 +177,9 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
 
-    store.appendMessage(id, 'user', content)
+    if (session.message_source !== 'opencode') {
+      store.appendMessage(id, 'user', content)
+    }
 
     const oc = opencodeBackendEnabled()
     const agentInput = oc
@@ -146,7 +190,9 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       const reply = oc
         ? await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id)
         : await runMockAgentTurn(hub, id, content, traceId, session.sandbox_id)
-      store.appendMessage(id, 'assistant', reply)
+      if (session.message_source !== 'opencode') {
+        store.appendMessage(id, 'assistant', reply)
+      }
     })()
 
     return c.json(
@@ -257,12 +303,13 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     return c.json({ catalog, trace_id: c.get('traceId') })
   })
 
-  app.get('/api/v1/skills', (c) => {
+  app.get('/api/v1/skills', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = store.sandboxForUser(userId)
+    const installed = await skills.listInstalled(sandbox_id)
     return c.json({
       sandbox_id,
-      installed: skills.listInstalled(sandbox_id),
+      installed,
       agents_md: skills.agentsMd(sandbox_id),
       skill_versions: skills.skillVersions(sandbox_id),
       trace_id: c.get('traceId'),
@@ -292,10 +339,10 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     })
   })
 
-  app.post('/api/v1/skills/sync', (c) => {
+  app.post('/api/v1/skills/sync', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = store.sandboxForUser(userId)
-    const { count, agents_md } = skills.sync(sandbox_id)
+    const { count, agents_md } = await skills.sync(sandbox_id)
     return c.json({
       synced: count,
       agents_md,
@@ -304,11 +351,11 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     })
   })
 
-  app.delete('/api/v1/skills/:skillId', (c) => {
+  app.delete('/api/v1/skills/:skillId', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = store.sandboxForUser(userId)
     const skillId = c.req.param('skillId')
-    const { ok, agents_md } = skills.uninstall(sandbox_id, skillId)
+    const { ok, agents_md } = await skills.uninstall(sandbox_id, skillId)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'skill not installed')
     return c.json({
       removed: skillId,
@@ -318,8 +365,37 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     })
   })
 
-  app.get('/api/v1/mcp/servers', (c) => {
+  app.get('/api/v1/mcp/servers', async (c) => {
     const userId = c.get('userId')
+    const cfg = readOpencodeConfig()
+    if (cfg) {
+      try {
+        const fromConfig = await opencodeMcpListServers(cfg)
+        const shadow = mcp.list(userId)
+        const byName = new Map<string, { id: string; name: string; url: string; created_at: string; opencode_status?: string }>()
+        for (const s of shadow) {
+          byName.set(s.name, {
+            id: s.id,
+            name: s.name,
+            url: s.url,
+            created_at: s.created_at,
+          })
+        }
+        for (const s of fromConfig) {
+          const cur = byName.get(s.name)
+          if (cur) {
+            cur.opencode_status = s.opencode_status
+            if (!cur.url) cur.url = s.url
+          } else {
+            byName.set(s.name, s)
+          }
+        }
+        return c.json({ servers: [...byName.values()], trace_id: c.get('traceId') })
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'OPENCODE_MCP_FAILED', msg)
+      }
+    }
     return c.json({ servers: mcp.list(userId), trace_id: c.get('traceId') })
   })
 
@@ -338,13 +414,35 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     if (typeof o.url !== 'string' || !o.url.trim()) {
       return err(c, 400, 'INVALID_BODY', 'url required')
     }
+    const cfg = readOpencodeConfig()
+    if (cfg) {
+      try {
+        await opencodeMcpAddRemote(cfg, o.name.trim(), o.url.trim())
+        const row = mcp.upsertShadow(userId, o.name.trim(), o.url.trim())
+        return c.json({ server: row, trace_id: c.get('traceId') }, 201)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'OPENCODE_MCP_ADD_FAILED', msg)
+      }
+    }
     const row = mcp.add(userId, o.name, o.url)
     return c.json({ server: row, trace_id: c.get('traceId') }, 201)
   })
 
-  app.delete('/api/v1/mcp/servers/:id', (c) => {
+  app.delete('/api/v1/mcp/servers/:id', async (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
+    const cfg = readOpencodeConfig()
+    if (cfg) {
+      try {
+        await opencodeMcpDisconnect(cfg, id)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return err(c, 502, 'OPENCODE_MCP_DISCONNECT_FAILED', msg)
+      }
+      mcp.remove(userId, id)
+      return c.body(null, 204)
+    }
     const ok = mcp.remove(userId, id)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'mcp server not found')
     return c.body(null, 204)

@@ -49,6 +49,12 @@ export class SkillRegistry {
     return true
   }
 
+  /** Replace installed list (e.g. rescan `.claude/skills` on disk). */
+  setAllForSandbox(sandboxId: string, skills: InstalledSkill[]): void {
+    this.bySandbox.set(sandboxId, [...skills])
+    this.rebuildAgentsMd(sandboxId, skills)
+  }
+
   syncAll(sandboxId: string): number {
     const list = [...(this.bySandbox.get(sandboxId) ?? [])]
     const now = new Date().toISOString()

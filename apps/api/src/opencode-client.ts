@@ -19,15 +19,25 @@ export function readOpencodeConfig(): OpencodeClientConfig | null {
   return { baseUrl: baseUrl.replace(/\/$/, ''), directory, auth }
 }
 
-function headers(cfg: OpencodeClientConfig, extra?: Record<string, string>): HeadersInit {
+function headers(cfg: OpencodeClientConfig, extra?: Record<string, string>, json = true): HeadersInit {
   const h = new Headers(extra)
-  h.set('Content-Type', 'application/json')
+  if (json) h.set('Content-Type', 'application/json')
   h.set('x-opencode-directory', cfg.directory)
   if (cfg.auth) {
     const token = Buffer.from(`${cfg.auth.user}:${cfg.auth.pass}`, 'utf8').toString('base64')
     h.set('Authorization', `Basic ${token}`)
   }
   return h
+}
+
+/** POST without JSON body (some OpenCode routes use empty body). */
+export async function opencodePostEmpty(cfg: OpencodeClientConfig, pathname: string): Promise<void> {
+  const res = await fetch(`${cfg.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, {
+    method: 'POST',
+    headers: headers(cfg, undefined, false),
+  })
+  const text = await res.text()
+  if (!res.ok) throw new Error(`opencode POST ${pathname} ${res.status}: ${text.slice(0, 400)}`)
 }
 
 export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: string): Promise<{ id: string }> {
@@ -41,7 +51,7 @@ export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: s
   if (!res.ok) {
     throw new Error(`opencode session create ${res.status}: ${text.slice(0, 500)}`)
   }
-  const j = JSON.parse(text) as { id: string }
+  const j = JSON.parse(text) as { id: string; title?: string; time?: { created: number } }
   if (!j?.id) throw new Error('opencode session create: missing id')
   return j
 }
@@ -49,12 +59,31 @@ export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: s
 export async function opencodeDeleteSession(cfg: OpencodeClientConfig, sessionId: string): Promise<void> {
   const res = await fetch(`${cfg.baseUrl}/session/${encodeURIComponent(sessionId)}`, {
     method: 'DELETE',
-    headers: headers(cfg, { Accept: 'application/json' }),
+    headers: headers(cfg, { Accept: 'application/json' }, false),
   })
   if (!res.ok && res.status !== 404) {
     const text = await res.text()
     throw new Error(`opencode session delete ${res.status}: ${text.slice(0, 300)}`)
   }
+}
+
+export async function opencodeJson<T>(
+  cfg: OpencodeClientConfig,
+  method: string,
+  pathname: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(`${cfg.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, {
+    method,
+    headers: headers(cfg, undefined, body !== undefined),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await res.text()
+  if (!res.ok) {
+    throw new Error(`opencode ${method} ${pathname} ${res.status}: ${text.slice(0, 600)}`)
+  }
+  if (!text) return undefined as T
+  return JSON.parse(text) as T
 }
 
 export async function opencodeSendMessage(

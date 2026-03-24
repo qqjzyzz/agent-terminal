@@ -6,13 +6,14 @@ import { SkillRegistry } from './skill-registry.js'
 export type CatalogSkill = { skill_ref: string; name: string; description: string }
 
 /**
- * M2 mock: reads a local directory as if it were `SKILLS_GIT_BASE` clone result.
- * Later: swap `listCatalog` / `readSkillMd` for git + remote sandbox upload.
+ * Catalog from local fixtures; when `opencodeWorkspaceDir` is set, install/sync write under
+ * `<workspace>/.claude/skills/` (OpenCode discovery).
  */
 export class SkillsService {
   constructor(
     private registry: SkillRegistry,
     private catalogRoot: string,
+    private opencodeWorkspaceDir: string | null = null,
   ) {}
 
   async listCatalog(): Promise<CatalogSkill[]> {
@@ -33,13 +34,52 @@ export class SkillsService {
     return out.sort((a, b) => a.skill_ref.localeCompare(b.skill_ref))
   }
 
+  async syncInstalledFromWorkspace(sandboxId: string): Promise<void> {
+    if (!this.opencodeWorkspaceDir) return
+    const root = path.join(this.opencodeWorkspaceDir, '.claude/skills')
+    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [] as import('node:fs').Dirent[])
+    const rows: InstalledSkill[] = []
+    const now = new Date().toISOString()
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue
+      const ref = ent.name
+      const mdPath = path.join(root, ref, 'SKILL.md')
+      const raw = await fs.readFile(mdPath, 'utf8').catch(() => '')
+      if (!raw.trim()) continue
+      const st = await fs.stat(mdPath).catch(() => null)
+      const ver = st ? `0.0.${Math.floor(st.mtimeMs / 1000) % 100000}` : '0.0.1'
+      rows.push({
+        skill_id: ref,
+        name: parseFrontmatter(raw, 'name') ?? ref,
+        source_ref: ref,
+        installed_at: now,
+        last_synced_at: now,
+        version: ver,
+      })
+    }
+    rows.sort((a, b) => a.source_ref.localeCompare(b.source_ref))
+    this.registry.setAllForSandbox(sandboxId, rows)
+  }
+
   async install(sandboxId: string, skillRef: string): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
     const ref = skillRef.trim()
     if (!ref) return { error: 'skill_ref required' }
-    const mdPath = path.join(this.catalogRoot, ref, 'SKILL.md')
+    const srcDir = path.join(this.catalogRoot, ref)
+    const mdPath = path.join(srcDir, 'SKILL.md')
     const raw = await fs.readFile(mdPath, 'utf8').catch(() => '')
     if (!raw.trim()) return { error: 'SKILL.md missing or unreadable' }
     const name = parseFrontmatter(raw, 'name') ?? ref
+
+    if (this.opencodeWorkspaceDir) {
+      const dest = path.join(this.opencodeWorkspaceDir, '.claude/skills', ref)
+      await fs.mkdir(path.dirname(dest), { recursive: true })
+      await fs.cp(srcDir, dest, { recursive: true })
+      await this.syncInstalledFromWorkspace(sandboxId)
+      const skill = this.registry.list(sandboxId).find((s) => s.source_ref === ref)
+      if (!skill) return { error: 'install copy failed' }
+      return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
+
     const skill = this.registry.upsert(sandboxId, {
       name,
       source_ref: ref,
@@ -48,17 +88,32 @@ export class SkillsService {
     return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
   }
 
-  uninstall(sandboxId: string, skillId: string): { ok: boolean; agents_md: string } {
+  async uninstall(sandboxId: string, skillId: string): Promise<{ ok: boolean; agents_md: string }> {
+    if (this.opencodeWorkspaceDir) {
+      const list = this.registry.list(sandboxId)
+      const row = list.find((s) => s.skill_id === skillId)
+      const dirName = row?.source_ref ?? skillId
+      const dir = path.join(this.opencodeWorkspaceDir, '.claude/skills', dirName)
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+      await this.syncInstalledFromWorkspace(sandboxId)
+      return { ok: true, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
     const ok = this.registry.remove(sandboxId, skillId)
     return { ok, agents_md: this.registry.agentsMdFor(sandboxId) }
   }
 
-  sync(sandboxId: string): { count: number; agents_md: string } {
+  async sync(sandboxId: string): Promise<{ count: number; agents_md: string }> {
+    if (this.opencodeWorkspaceDir) {
+      await this.syncInstalledFromWorkspace(sandboxId)
+      const count = this.registry.list(sandboxId).length
+      return { count, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
     const count = this.registry.syncAll(sandboxId)
     return { count, agents_md: this.registry.agentsMdFor(sandboxId) }
   }
 
-  listInstalled(sandboxId: string): InstalledSkill[] {
+  async listInstalled(sandboxId: string): Promise<InstalledSkill[]> {
+    if (this.opencodeWorkspaceDir) await this.syncInstalledFromWorkspace(sandboxId)
     return this.registry.list(sandboxId)
   }
 

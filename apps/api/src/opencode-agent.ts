@@ -25,7 +25,8 @@ export function opencodeBackendEnabled(): boolean {
 
 const ocLocks = new Map<string, Promise<string>>()
 
-async function ensureOcSession(
+/** Resolves OpenCode session id (legacy sessions may create lazily). */
+async function resolveOcSessionId(
   cfg: OpencodeClientConfig,
   store: SessionStore,
   terminalSessionId: string,
@@ -34,6 +35,7 @@ async function ensureOcSession(
 ): Promise<string> {
   const s = store.getSession(terminalSessionId, userId)
   if (!s) throw new Error('session_not_found')
+  if (s.message_source === 'opencode') return s.session_id
   if (s.opencode_session_id) return s.opencode_session_id
 
   let p = ocLocks.get(terminalSessionId)
@@ -139,7 +141,7 @@ export async function runOpencodeAgentTurn(
 
   let reply = ''
   try {
-    const ocId = await ensureOcSession(cfg, store, terminalSessionId, userId, session.title)
+    const ocId = await resolveOcSessionId(cfg, store, terminalSessionId, userId, session.title)
     const body = await opencodeSendMessage(cfg, ocId, userText)
     emitToolParts(hub, terminalSessionId, base, body)
     reply = extractAssistantText(body)

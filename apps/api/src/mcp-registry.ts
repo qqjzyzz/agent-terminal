@@ -30,9 +30,28 @@ export class McpRegistry {
     return row
   }
 
+  /** OpenCode shadow: stable id === name for disconnect + list merge. */
+  upsertShadow(userId: string, name: string, url: string): McpServerRecord {
+    const n = name.trim()
+    const u = url.trim()
+    const list = [...(this.byUser.get(userId) ?? [])]
+    const idx = list.findIndex((s) => s.name === n)
+    const row: McpServerRecord = {
+      id: n,
+      user_id: userId,
+      name: n,
+      url: u,
+      created_at: idx >= 0 ? list[idx]!.created_at : new Date().toISOString(),
+    }
+    if (idx >= 0) list[idx] = row
+    else list.push(row)
+    this.byUser.set(userId, list)
+    return row
+  }
+
   remove(userId: string, id: string): boolean {
     const list = [...(this.byUser.get(userId) ?? [])]
-    const next = list.filter((s) => s.id !== id)
+    const next = list.filter((s) => s.id !== id && s.name !== id)
     if (next.length === list.length) return false
     this.byUser.set(userId, next)
     return true
