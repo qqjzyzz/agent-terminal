@@ -199,6 +199,17 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       if (session.message_source !== 'opencode') {
         store.appendMessage(id, 'assistant', reply)
       }
+      hub.publish(id, {
+        event: 'message.done',
+        data: {
+          session_id: id,
+          sandbox_id: session.sandbox_id,
+          trace_id: traceId,
+          model_route: oc ? 'opencode' : 'mock',
+          role: 'assistant',
+          content: reply,
+        },
+      })
     })()
 
     return c.json(

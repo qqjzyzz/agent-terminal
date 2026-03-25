@@ -118,10 +118,6 @@ async function streamTextToHub(
     })
     await new Promise((r) => setTimeout(r, CHUNK_MS))
   }
-  hub.publish(terminalSessionId, {
-    event: 'message.done',
-    data: { ...base, role: 'assistant', content: reply },
-  })
 }
 
 /**

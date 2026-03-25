@@ -229,7 +229,8 @@ describe('M2 permission + mock agent', () => {
     await turn
 
     expect(cap.some((e) => e.event === 'permission.resolved')).toBe(true)
-    expect(cap.some((e) => e.event === 'message.done')).toBe(true)
+    expect(cap.some((e) => e.event === 'message.delta')).toBe(true)
+    expect(cap.some((e) => e.event === 'tool.end' && (e.data as { ok?: boolean }).ok === true)).toBe(true)
   })
 
   it('POST /permissions/resolve completes session-bound flow', async () => {

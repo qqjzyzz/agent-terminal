@@ -80,10 +80,6 @@ export async function runMockAgentTurn(
     await new Promise((r) => setTimeout(r, 30))
   }
   hub.publish(sessionId, {
-    event: 'message.done',
-    data: { ...base, role: 'assistant', content: reply },
-  })
-  hub.publish(sessionId, {
     event: 'tool.end',
     data: { ...base, tool_name: 'mock_echo', ok: true },
   })
