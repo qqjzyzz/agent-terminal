@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 980" font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <polygon points="0 0, 10 4, 0 8" fill="#1e3a5f"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <polygon points="0 0, 10 4, 0 8" fill="#1b5e20"/>
+    </marker>
+    <marker id="arrow-red" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <polygon points="0 0, 10 4, 0 8" fill="#b71c1c"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <polygon points="0 0, 10 4, 0 8" fill="#e65100"/>
+    </marker>
+  </defs>
+
+  <rect width="1400" height="980" fill="#f7f9fc"/>
+  <text x="700" y="36" text-anchor="middle" font-size="22" font-weight="700" fill="#0d1b2a">Agent Terminal — System Architecture</text>
+  <text x="700" y="58" text-anchor="middle" font-size="13" fill="#415a77">React + CopilotKit (AG-UI) → Hono API → OpenCode Sandbox</text>
+
+  <!-- Layer 1 Browser -->
+  <rect x="24" y="72" width="1352" height="168" rx="8" fill="#e3f2fd" stroke="#1565c0" stroke-width="2"/>
+  <rect x="24" y="72" width="1352" height="28" rx="8" fill="#1565c0"/>
+  <text x="40" y="92" font-size="14" font-weight="700" fill="#fff">Browser Layer</text>
+
+  <rect x="48" y="118" width="200" height="72" rx="6" fill="#fff" stroke="#1565c0"/>
+  <text x="148" y="145" text-anchor="middle" font-size="13" font-weight="600">React SPA</text>
+  <text x="148" y="165" text-anchor="middle" font-size="10" fill="#555">HTTP / AG-UI ↓</text>
+
+  <rect x="280" y="108" width="200" height="44" rx="6" fill="#fff" stroke="#1565c0"/>
+  <text x="380" y="128" text-anchor="middle" font-size="12" font-weight="600">CopilotChat</text>
+  <text x="380" y="143" text-anchor="middle" font-size="9" fill="#555">AG-UI 协议</text>
+
+  <rect x="500" y="108" width="200" height="44" rx="6" fill="#fff" stroke="#1565c0"/>
+  <text x="600" y="128" text-anchor="middle" font-size="12" font-weight="600">Skills 管理</text>
+  <text x="600" y="143" text-anchor="middle" font-size="9" fill="#555">安装 / 卸载 / 同步</text>
+
+  <rect x="720" y="108" width="200" height="44" rx="6" fill="#fff" stroke="#1565c0"/>
+  <text x="820" y="128" text-anchor="middle" font-size="12" font-weight="600">Session 管理</text>
+  <text x="820" y="143" text-anchor="middle" font-size="9" fill="#555">创建 / 切换 / 删除</text>
+
+  <rect x="280" y="162" width="640" height="36" rx="6" fill="#bbdefb" stroke="#1565c0"/>
+  <text x="600" y="185" text-anchor="middle" font-size="11" font-weight="600">Vite Dev :5173</text>
+
+  <line x1="148" y1="190" x2="148" y2="248" stroke="#1565c0" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="158" y="222" font-size="10" fill="#1565c0">HTTP / AG-UI</text>
+
+  <!-- Layer 2 App -->
+  <rect x="24" y="256" width="1352" height="248" rx="8" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2"/>
+  <rect x="24" y="256" width="1352" height="28" rx="8" fill="#2e7d32"/>
+  <text x="40" y="276" font-size="14" font-weight="700" fill="#fff">App Layer — Hono + Bun (:3000)</text>
+
+  <rect x="48" y="298" width="180" height="52" rx="6" fill="#fff" stroke="#2e7d32"/>
+  <text x="138" y="318" text-anchor="middle" font-size="11" font-weight="600">REST API</text>
+  <text x="138" y="335" text-anchor="middle" font-size="9" fill="#555">会话 · 消息 · MCP</text>
+
+  <rect x="244" y="298" width="180" height="52" rx="6" fill="#fff" stroke="#2e7d32"/>
+  <text x="334" y="318" text-anchor="middle" font-size="11" font-weight="600">AG-UI Runtime</text>
+  <text x="334" y="335" text-anchor="middle" font-size="9" fill="#555">OpenCodeAgent 适配</text>
+
+  <rect x="440" y="298" width="180" height="52" rx="6" fill="#fff" stroke="#2e7d32"/>
+  <text x="530" y="318" text-anchor="middle" font-size="11" font-weight="600">EventBus</text>
+  <text x="530" y="335" text-anchor="middle" font-size="9" fill="#555">SSE 桥接 · 权限批准</text>
+
+  <rect x="636" y="298" width="200" height="52" rx="6" fill="#fff" stroke="#2e7d32"/>
+  <text x="736" y="318" text-anchor="middle" font-size="11" font-weight="600">Skills 服务</text>
+  <text x="736" y="335" text-anchor="middle" font-size="9" fill="#555">git clone → upload</text>
+
+  <rect x="48" y="366" width="1296" height="40" rx="6" fill="#c8e6c9" stroke="#2e7d32"/>
+  <text x="696" y="390" text-anchor="middle" font-size="12" font-weight="600">OpenCodeClient — HTTP 客户端封装</text>
+
+  <path d="M 736 360 L 736 520 L 420 520" fill="none" stroke="#1565c0" stroke-width="2" stroke-dasharray="8 5" marker-end="url(#arrow)"/>
+  <text x="752" y="498" font-size="10" fill="#1565c0">upload SKILL.md</text>
+
+  <line x1="696" y1="406" x2="320" y2="520" stroke="#2e7d32" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+  <text x="400" y="452" font-size="11" font-weight="600" fill="#1b5e20">HTTP 内网</text>
+
+  <!-- Layer 3 Sandbox -->
+  <rect x="24" y="520" width="1352" height="320" rx="8" fill="#fff3e0" stroke="#ef6c00" stroke-width="2"/>
+  <rect x="24" y="520" width="1352" height="28" rx="8" fill="#ef6c00"/>
+  <text x="40" y="540" font-size="14" font-weight="700" fill="#fff">Sandbox Layer — Docker / MicroVM</text>
+
+  <rect x="48" y="558" width="120" height="56" rx="6" fill="#fff" stroke="#ef6c00"/>
+  <text x="108" y="582" text-anchor="middle" font-size="10" font-weight="600">.agent/</text>
+  <text x="108" y="598" text-anchor="middle" font-size="9" fill="#555">数据</text>
+
+  <rect x="188" y="548" width="220" height="76" rx="6" fill="#fff" stroke="#e65100" stroke-width="2"/>
+  <text x="298" y="572" text-anchor="middle" font-size="12" font-weight="700">Bun Proxy (:8080)</text>
+  <text x="298" y="592" text-anchor="middle" font-size="9" fill="#555">CORS · 转发 · /skill/* 路由</text>
+
+  <rect x="430" y="548" width="260" height="76" rx="6" fill="#fff" stroke="#e65100" stroke-width="2"/>
+  <text x="560" y="572" text-anchor="middle" font-size="12" font-weight="700">OpenCode Server (:4096)</text>
+  <text x="560" y="592" text-anchor="middle" font-size="9" fill="#555">AI Agent 内核</text>
+
+  <line x1="408" y1="586" x2="430" y2="586" stroke="#e65100" stroke-width="2" marker-end="url(#arrow-orange)"/>
+
+  <rect x="720" y="552" width="140" height="44" rx="6" fill="#ffe0b2" stroke="#ef6c00"/>
+  <text x="790" y="572" text-anchor="middle" font-size="10" font-weight="600">.claude/skills/</text>
+  <text x="790" y="586" text-anchor="middle" font-size="8" fill="#555">目录</text>
+
+  <path d="M 720 574 L 650 574 L 650 586 L 408 586" fill="none" stroke="#ef6c00" stroke-width="1.5" stroke-dasharray="6 4"/>
+
+  <rect x="900" y="552" width="100" height="44" rx="6" fill="#ffe0b2" stroke="#ef6c00"/>
+  <text x="950" y="578" text-anchor="middle" font-size="10" font-weight="600">AGENTS.md</text>
+
+  <path d="M 860 574 L 880 574" stroke="#ef6c00" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <path d="M 880 565 L 900 565 M 900 583 L 880 583" stroke="#ef6c00" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="868" y="558" font-size="8" fill="#e65100">sync</text>
+
+  <rect x="188" y="648" width="160" height="56" rx="6" fill="#fff" stroke="#ef6c00"/>
+  <text x="268" y="672" text-anchor="middle" font-size="11" font-weight="600">LLM 调用</text>
+  <text x="268" y="688" text-anchor="middle" font-size="8" fill="#555">⇄ OpenCode</text>
+
+  <rect x="368" y="648" width="200" height="56" rx="6" fill="#fff" stroke="#ef6c00"/>
+  <text x="468" y="672" text-anchor="middle" font-size="11" font-weight="600">工具执行</text>
+  <text x="468" y="688" text-anchor="middle" font-size="8" fill="#555">Bash / 文件 / MCP</text>
+
+  <rect x="588" y="648" width="160" height="56" rx="6" fill="#fff" stroke="#ef6c00"/>
+  <text x="668" y="672" text-anchor="middle" font-size="11" font-weight="600">SSE 事件流</text>
+  <text x="668" y="688" text-anchor="middle" font-size="8" fill="#555">⇄ OpenCode</text>
+
+  <path d="M 560 624 L 268 648" fill="none" stroke="#ef6c00" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M 560 624 L 468 648" fill="none" stroke="#ef6c00" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M 560 624 L 668 648" fill="none" stroke="#ef6c00" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M 690 624 L 668 648" fill="none" stroke="#ef6c00" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+  <!-- Layer 4 External -->
+  <rect x="24" y="860" width="1352" height="100" rx="8" fill="#ffebee" stroke="#c62828" stroke-width="2"/>
+  <rect x="24" y="860" width="1352" height="28" rx="8" fill="#c62828"/>
+  <text x="40" y="880" font-size="14" font-weight="700" fill="#fff">External Services</text>
+
+  <rect x="80" y="902" width="240" height="44" rx="6" fill="#fff" stroke="#c62828"/>
+  <text x="200" y="928" text-anchor="middle" font-size="11" font-weight="600">Prompt Engine / LLM Gateway</text>
+
+  <rect x="360" y="902" width="160" height="44" rx="6" fill="#fff" stroke="#c62828" stroke-dasharray="6 4"/>
+  <text x="440" y="928" text-anchor="middle" font-size="11" font-weight="600">Stargate</text>
+  <text x="440" y="940" text-anchor="middle" font-size="8" fill="#555">（可选）</text>
+
+  <rect x="560" y="902" width="200" height="44" rx="6" fill="#fff" stroke="#c62828"/>
+  <text x="660" y="928" text-anchor="middle" font-size="11" font-weight="600">AI Marketplace</text>
+  <text x="660" y="940" text-anchor="middle" font-size="8" fill="#555">内网 Git 目录</text>
+
+  <path d="M 268 648 L 268 902" fill="none" stroke="#c62828" stroke-width="2" stroke-dasharray="8 5" marker-end="url(#arrow-red)"/>
+  <text x="278" y="780" font-size="10" fill="#b71c1c">LLM 链路</text>
+
+  <path d="M 668 704 L 668 790 L 440 790 L 440 902" fill="none" stroke="#e65100" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrow-orange)"/>
+  <text x="500" y="812" font-size="9" fill="#e65100">SSE / 工具（可选出口）</text>
+
+  <path d="M 660 902 L 660 368 L 736 368" fill="none" stroke="#c62828" stroke-width="2" stroke-dasharray="8 5" marker-end="url(#arrow-red)"/>
+  <text x="672" y="410" font-size="10" fill="#b71c1c">git clone</text>
+</svg>

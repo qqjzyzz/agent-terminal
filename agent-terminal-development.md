@@ -2,7 +2,7 @@
 
 **产品定位：** 内部金融投顾平台的智能终端（对话式 Agent + 可扩展技能与工具）  
 **技术主线：** React + Vite（M1：`fetch` + SSE，事件形态对齐 AG-UI 子集；CopilotKit 列为 M1.5+）→ Hono API（**当前仓库：** Node + `tsx` + `@hono/node-server`，默认 :3000；Bun 仍为可选目标）→ OpenCode 沙箱（Docker / MicroVM）  
-**文档版本：** 0.1.4  
+**文档版本：** 0.1.5  
 **状态：** 需求与架构基线（待对接具体内网组件版本号）
 
 ## 目录
@@ -69,9 +69,10 @@
 
 ### 2.3 架构示意图引用
 
-- **权威示意图（仓库内）：** 与本节及第 4 节对照使用时，以 **`assets/agent-terminal-architecture.png`**（*Agent Terminal — System Architecture*）为准。历史文档若提及 `stru.jpg`，与本文件指向同一示意图时可等同视之，以仓库内实际文件名为准。
+- **权威示意图（仓库内）：** 与本节及第 4 节对照使用时，以 **`assets/agent-terminal-architecture.svg`**（矢量，便于与产品原稿逐块对齐编辑）及导出的 **`assets/agent-terminal-architecture.png`**（位图预览）为准，标题均为 *Agent Terminal — System Architecture*，副标题与 **`stru.jpg`**（仓库根目录对照稿）一致：**React + CopilotKit (AG-UI) → Hono API → OpenCode Sandbox**。
+- **与 `stru.jpg` 对齐要点：** 四层分色（Browser / App / Sandbox / External）；Browser 内 React SPA、CopilotChat（AG-UI 协议）、Skills/Session 管理与 Vite :5173；App 内 REST、AG-UI Runtime、EventBus、Skills 服务（git clone→upload）、OpenCodeClient；**虚线「git clone」**由 **AI Marketplace** 指向 **Skills 服务**（内网目录拉取）；**虚线「upload SKILL.md」**由 **Skills 服务** 至 **Bun Proxy**；Sandbox 内 Bun Proxy :8080、OpenCode :4096、`.claude/skills/` 与 **AGENTS.md** 双向 **sync**、LLM 调用 / 工具执行（Bash·文件·MCP）/ SSE 事件流与内核互联；External 含 LLM Gateway、Stargate（可选）、AI Marketplace。
 - **拓扑摘要：** Browser → Hono（:3000）→ Sandbox（Bun Proxy :8080 → OpenCode :4096）→ External（LLM 网关、内网技能 Git、可选 Stargate）。
-- **维护约定：** 若架构图变更，应更新 `assets/agent-terminal-architecture.png`（或替换为同角色新文件并改本节路径），并同步修订本文档第 2、3、4 节与附录 A；安全评审与运维分工以图中模块边界为检查清单。
+- **维护约定：** 改图请优先编辑 **SVG** 后重新导出 PNG（如 macOS：`qlmanage -t -s 2400 -o assets assets/agent-terminal-architecture.svg` 再覆盖 `agent-terminal-architecture.png`），并同步修订本文档第 2、3、4 节与附录 A。
 
 ---
 
@@ -197,7 +198,8 @@
 agent-terminal/
 ├── agent-terminal-development.md   # 本开发文档
 ├── assets/
-│   └── agent-terminal-architecture.png   # 系统架构示意图（与 §2.3 对应）
+│   ├── agent-terminal-architecture.svg   # 架构图矢量源（与 stru.jpg 对齐）
+│   └── agent-terminal-architecture.png   # 同上导出位图（与 §2.3 对应）
 ├── apps/
 │   ├── web/          # React + Vite（M1 自研聊天 UI；CopilotKit 可选后续）
 │   └── api/          # Hono + Node（tsx）或可选 Bun
@@ -281,3 +283,4 @@ agent-terminal/
 | 0.1.2 | 2026-03-24 | 对齐 `stru.jpg`：图示引用、Stargate 接法、AI Marketplace 与内网 Git 用语、环境变量与附录名词 |
 | 0.1.3 | 2026-03-24 | 图示落盘至 `assets/agent-terminal-architecture.png` 并全文改引用；目录（TOC）；技能安装/卸载/同步与 Skills Service、`AGENTS.md` 对称说明；架构图 Marketplace↔SSE 连线释义 |
 | 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；M1 身份（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
+| 0.1.5 | 2026-03-25 | 架构图升级：`agent-terminal-architecture.svg` 与 `stru.jpg` 四层与数据流细节对齐；PNG 由 SVG 导出；§2.3 维护说明更新 |
