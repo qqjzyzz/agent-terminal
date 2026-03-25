@@ -110,6 +110,35 @@ describe('M1 API', () => {
     expect(j.sandbox_id).toBe('sandbox-bob')
   })
 
+  it('JWT sub when AUTH_DEV_JWT_SUB enabled (unverified; dev only)', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    try {
+      const { app } = makeSystem()
+      const payload = Buffer.from(JSON.stringify({ sub: 'jwt-alice' })).toString('base64url')
+      const token = `e30.${payload}.x`
+      const res = await app.request('/api/v1/me/sandbox', {
+        headers: { Authorization: `Bearer ${token}`, 'X-Request-Id': 'r-jwt' },
+      })
+      const j = (await res.json()) as { sandbox_id: string }
+      expect(j.sandbox_id).toBe('sandbox-jwt-alice')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('Bearer mock- wins over X-User-Id', async () => {
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/me/sandbox', {
+      headers: {
+        Authorization: 'Bearer mock-bob',
+        'X-User-Id': 'other',
+        'X-Request-Id': 'r3',
+      },
+    })
+    const j = (await res.json()) as { sandbox_id: string }
+    expect(j.sandbox_id).toBe('sandbox-bob')
+  })
+
   it('soft-deletes session', async () => {
     const { app } = makeSystem()
     const create = await app.request('/api/v1/sessions', {

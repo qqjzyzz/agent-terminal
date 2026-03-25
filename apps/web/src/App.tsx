@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-const USER_HEADER = 'X-User-Id'
-const DEV_USER = 'dev-user'
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+const DEV_USER = import.meta.env.VITE_DEV_USER?.trim() || 'dev-user'
+const AUTH_MODE = (import.meta.env.VITE_AUTH_MODE?.trim() || 'x_user') as 'x_user' | 'bearer_mock' | 'bearer_env'
+/** EventSource cannot send Authorization; align with JWT `sub` when using bearer_env + AUTH_DEV_JWT_SUB. */
+const SSE_USER_ID = import.meta.env.VITE_SSE_USER_ID?.trim() || DEV_USER
+
+function apiUrl(path: string): string {
+  const p = path.startsWith('/') ? path : `/${path}`
+  return API_BASE ? `${API_BASE}${p}` : p
+}
 
 type SessionRow = { session_id: string; title: string; created_at: string; sandbox_id: string }
 type MessageRow = { message_id: string; role: string; content: string; created_at: string }
@@ -18,10 +26,18 @@ type McpRow = { id: string; name: string; url: string; created_at: string }
 type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
 
 function apiHeaders(): HeadersInit {
-  return {
-    [USER_HEADER]: DEV_USER,
+  const h: Record<string, string> = {
     'X-Request-Id': crypto.randomUUID(),
   }
+  if (AUTH_MODE === 'bearer_mock') {
+    h['Authorization'] = `Bearer mock-${DEV_USER}`
+  } else if (AUTH_MODE === 'bearer_env') {
+    const tok = import.meta.env.VITE_DEV_ACCESS_TOKEN?.trim()
+    if (tok) h['Authorization'] = tok.startsWith('Bearer ') ? tok : `Bearer ${tok}`
+  } else {
+    h['X-User-Id'] = DEV_USER
+  }
+  return h
 }
 
 export function App() {
@@ -43,13 +59,13 @@ export function App() {
   const esRef = useRef<EventSource | null>(null)
 
   const refreshSessions = useCallback(async () => {
-    const r = await fetch('/api/v1/sessions', { headers: apiHeaders() })
+    const r = await fetch(apiUrl('/api/v1/sessions'), { headers: apiHeaders() })
     const j = (await r.json()) as { sessions: SessionRow[] }
     setSessions(j.sessions)
   }, [])
 
   const loadSession = useCallback(async (id: string): Promise<MessageRow[] | null> => {
-    const r = await fetch(`/api/v1/sessions/${id}`, { headers: apiHeaders() })
+    const r = await fetch(apiUrl(`/api/v1/sessions/${id}`), { headers: apiHeaders() })
     if (!r.ok) {
       try {
         const j = (await r.json()) as { message?: string; code?: string }
@@ -66,8 +82,8 @@ export function App() {
 
   const refreshSkills = useCallback(async () => {
     const [c, s] = await Promise.all([
-      fetch('/api/v1/skills/catalog', { headers: apiHeaders() }),
-      fetch('/api/v1/skills', { headers: apiHeaders() }),
+      fetch(apiUrl('/api/v1/skills/catalog'), { headers: apiHeaders() }),
+      fetch(apiUrl('/api/v1/skills'), { headers: apiHeaders() }),
     ])
     const cj = (await c.json()) as { catalog: CatalogRow[] }
     const sj = (await s.json()) as { installed: InstalledSkill[]; agents_md: string }
@@ -78,14 +94,14 @@ export function App() {
   }, [])
 
   const refreshMcp = useCallback(async () => {
-    const r = await fetch('/api/v1/mcp/servers', { headers: apiHeaders() })
+    const r = await fetch(apiUrl('/api/v1/mcp/servers'), { headers: apiHeaders() })
     const j = (await r.json()) as { servers: McpRow[] }
     setMcpServers(j.servers)
   }, [])
 
   useEffect(() => {
     void (async () => {
-      const r = await fetch('/api/v1/me/sandbox', { headers: apiHeaders() })
+      const r = await fetch(apiUrl('/api/v1/me/sandbox'), { headers: apiHeaders() })
       const j = (await r.json()) as {
         sandbox_id: string
         status: string
@@ -107,7 +123,7 @@ export function App() {
     if (!activeId) return
     esRef.current?.close()
     setStreaming('')
-    const url = `/api/v1/sessions/${activeId}/events?user_id=${encodeURIComponent(DEV_USER)}`
+    const url = apiUrl(`/api/v1/sessions/${activeId}/events?user_id=${encodeURIComponent(SSE_USER_ID)}`)
     const es = new EventSource(url)
     esRef.current = es
 
@@ -166,7 +182,7 @@ export function App() {
   }, [activeId, loadSession])
 
   async function createSession() {
-    const r = await fetch('/api/v1/sessions', {
+    const r = await fetch(apiUrl('/api/v1/sessions'), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: `会话 ${new Date().toLocaleTimeString()}` }),
@@ -185,7 +201,7 @@ export function App() {
   }
 
   async function removeSession(id: string) {
-    await fetch(`/api/v1/sessions/${id}`, { method: 'DELETE', headers: apiHeaders() })
+    await fetch(apiUrl(`/api/v1/sessions/${id}`), { method: 'DELETE', headers: apiHeaders() })
     if (activeId === id) {
       setActiveId(null)
       setMessages([])
@@ -201,7 +217,7 @@ export function App() {
     const before = await loadSession(activeId)
     const assistantBefore = (before ?? []).filter((m) => m.role === 'assistant').length
 
-    const r = await fetch(`/api/v1/sessions/${activeId}/messages`, {
+    const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/messages`), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: text }),
@@ -230,7 +246,7 @@ export function App() {
 
   async function installSkill() {
     if (!installRef.trim()) return
-    const r = await fetch('/api/v1/skills/install', {
+    const r = await fetch(apiUrl('/api/v1/skills/install'), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ skill_ref: installRef.trim() }),
@@ -244,7 +260,7 @@ export function App() {
   }
 
   async function syncSkills() {
-    const r = await fetch('/api/v1/skills/sync', { method: 'POST', headers: apiHeaders() })
+    const r = await fetch(apiUrl('/api/v1/skills/sync'), { method: 'POST', headers: apiHeaders() })
     if (!r.ok) {
       setStatus('同步失败')
       return
@@ -254,14 +270,14 @@ export function App() {
   }
 
   async function uninstallSkill(id: string) {
-    await fetch(`/api/v1/skills/${id}`, { method: 'DELETE', headers: apiHeaders() })
+    await fetch(apiUrl(`/api/v1/skills/${id}`), { method: 'DELETE', headers: apiHeaders() })
     await refreshSkills()
     setStatus('已卸载技能')
   }
 
   async function addMcp() {
     if (!mcpName.trim() || !mcpUrl.trim()) return
-    const r = await fetch('/api/v1/mcp/servers', {
+    const r = await fetch(apiUrl('/api/v1/mcp/servers'), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: mcpName.trim(), url: mcpUrl.trim() }),
@@ -277,13 +293,13 @@ export function App() {
   }
 
   async function removeMcp(id: string) {
-    await fetch(`/api/v1/mcp/servers/${id}`, { method: 'DELETE', headers: apiHeaders() })
+    await fetch(apiUrl(`/api/v1/mcp/servers/${id}`), { method: 'DELETE', headers: apiHeaders() })
     await refreshMcp()
   }
 
   async function resolvePermission(allow: boolean) {
     if (!pendingPerm) return
-    const r = await fetch(`/api/v1/sessions/${pendingPerm.session_id}/permissions/resolve`, {
+    const r = await fetch(apiUrl(`/api/v1/sessions/${pendingPerm.session_id}/permissions/resolve`), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_id: pendingPerm.request_id, allow }),

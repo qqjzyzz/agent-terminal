@@ -1,0 +1,482 @@
+openapi: 3.0.3
+info:
+  title: Agent Terminal API
+  description: |
+    Hono 应用层 REST + SSE（M1 基线；含 M2 技能/MCP/权限扩展）。
+    权威契约：与本文件冲突时以本文件为准，并回写 `agent-terminal-development.md` §7。
+  version: 0.2.0
+
+servers:
+  - url: http://127.0.0.1:3000
+    description: Local API (`npm run dev -w api`)
+
+tags:
+  - name: sessions
+  - name: sandbox
+  - name: skills
+  - name: mcp
+  - name: sse
+
+paths:
+  /api/v1/sessions:
+    post:
+      tags: [sessions]
+      summary: Create session
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionCreated'
+        '502':
+          $ref: '#/components/responses/Error'
+    get:
+      tags: [sessions]
+      summary: List sessions for current user
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions, trace_id]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SessionSummary'
+                  trace_id:
+                    type: string
+
+  /api/v1/sessions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      tags: [sessions]
+      summary: Session detail with messages
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionDetail'
+        '404':
+          $ref: '#/components/responses/Error'
+        '502':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    delete:
+      tags: [sessions]
+      summary: Soft-delete session
+      responses:
+        '204':
+          description: No content
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sessions/{id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [sessions]
+      summary: Submit user message (async; SSE for stream)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, trace_id, session_id, sandbox_id]
+                properties:
+                  accepted:
+                    type: boolean
+                  trace_id:
+                    type: string
+                  session_id:
+                    type: string
+                  sandbox_id:
+                    type: string
+                  skill_versions:
+                    type: object
+                    additionalProperties:
+                      type: string
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sessions/{id}/permissions/resolve:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [sessions]
+      summary: Resolve pending tool permission (OpenCode / mock)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, allow]
+              properties:
+                request_id:
+                  type: string
+                allow:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  trace_id:
+                    type: string
+                  session_id:
+                    type: string
+                  sandbox_id:
+                    type: string
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '502':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sessions/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - name: user_id
+        in: query
+        description: |
+          Dev fallback when EventSource cannot send `Authorization` / `X-User-Id`.
+          Must match resolved user identity (e.g. JWT `sub`).
+        schema:
+          type: string
+    get:
+      tags: [sse]
+      summary: SSE event stream
+      responses:
+        '200':
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/me/sandbox:
+    get:
+      tags: [sandbox]
+      summary: Current user sandbox / OpenCode health
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sandbox_id:
+                    type: string
+                  status:
+                    type: string
+                  base_url:
+                    type: string
+                  opencode_directory:
+                    type: string
+                  opencode_reachable:
+                    type: boolean
+                  opencode_version:
+                    type: string
+                  note:
+                    type: string
+                  trace_id:
+                    type: string
+
+  /api/v1/skills/catalog:
+    get:
+      tags: [skills]
+      summary: List installable skills (local catalog / fixtures in dev)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  catalog:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CatalogSkill'
+                  trace_id:
+                    type: string
+
+  /api/v1/skills:
+    get:
+      tags: [skills]
+      summary: Installed skills + AGENTS.md body for sandbox
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sandbox_id:
+                    type: string
+                  installed:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/InstalledSkill'
+                  agents_md:
+                    type: string
+                  skill_versions:
+                    type: object
+                    additionalProperties:
+                      type: string
+                  trace_id:
+                    type: string
+
+  /api/v1/skills/install:
+    post:
+      tags: [skills]
+      summary: Install skill from catalog ref
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [skill_ref]
+              properties:
+                skill_ref:
+                  type: string
+      responses:
+        '200':
+          description: OK
+        '400':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/skills/sync:
+    post:
+      tags: [skills]
+      summary: Sync all installed skills (bump versions in mock)
+      responses:
+        '200':
+          description: OK
+
+  /api/v1/skills/{skillId}:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [skills]
+      summary: Uninstall skill
+      responses:
+        '200':
+          description: OK
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/mcp/servers:
+    get:
+      tags: [mcp]
+      summary: List MCP servers
+      responses:
+        '200':
+          description: OK
+        '502':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [mcp]
+      summary: Register MCP server
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, url]
+              properties:
+                name:
+                  type: string
+                url:
+                  type: string
+      responses:
+        '201':
+          description: Created
+        '400':
+          $ref: '#/components/responses/Error'
+        '502':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/mcp/servers/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [mcp]
+      summary: Remove MCP server
+      responses:
+        '204':
+          description: No content
+        '404':
+          $ref: '#/components/responses/Error'
+        '502':
+          $ref: '#/components/responses/Error'
+
+components:
+  parameters:
+    SessionId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message, trace_id]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        trace_id:
+          type: string
+
+    SessionSummary:
+      type: object
+      properties:
+        session_id:
+          type: string
+        title:
+          type: string
+        created_at:
+          type: string
+        sandbox_id:
+          type: string
+
+    SessionCreated:
+      allOf:
+        - $ref: '#/components/schemas/SessionSummary'
+        - type: object
+          properties:
+            trace_id:
+              type: string
+            message_source:
+              type: string
+
+    MessageRow:
+      type: object
+      properties:
+        message_id:
+          type: string
+        role:
+          type: string
+        content:
+          type: string
+        created_at:
+          type: string
+
+    SessionDetail:
+      type: object
+      properties:
+        session_id:
+          type: string
+        title:
+          type: string
+        sandbox_id:
+          type: string
+        created_at:
+          type: string
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageRow'
+        trace_id:
+          type: string
+
+    CatalogSkill:
+      type: object
+      properties:
+        skill_ref:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+
+    InstalledSkill:
+      type: object
+      properties:
+        skill_id:
+          type: string
+        name:
+          type: string
+        source_ref:
+          type: string
+        installed_at:
+          type: string
+        last_synced_at:
+          type: string
+        version:
+          type: string
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Optional. `Bearer mock-<userId>` for local dev; or JWT when `AUTH_DEV_JWT_SUB` is enabled
+        (**decode `sub` only — not signature verification; dev/staging only**).
+    UserIdHeader:
+      type: apiKey
+      in: header
+      name: X-User-Id
+      description: Local dev convenience when not using Bearer identity.

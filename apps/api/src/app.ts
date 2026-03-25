@@ -17,6 +17,7 @@ import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } f
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
 import { resolvePermissionDecision } from './permissions.js'
+import { authTrustJwtSubFromEnv, resolveUserIdFromRequest } from './auth-context.js'
 
 export type AppVariables = {
   traceId: string
@@ -46,12 +47,10 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   })
 
   app.use('/*', async (c, next) => {
-    const auth = c.req.header('Authorization')
-    let userId = c.req.header('X-User-Id') ?? undefined
-    if (auth?.startsWith('Bearer mock-')) {
-      userId = auth.slice('Bearer mock-'.length).trim()
-    }
-    c.set('userId', userId?.trim() || 'anonymous')
+    const userId = resolveUserIdFromRequest(c.req.header('Authorization'), c.req.header('X-User-Id'), {
+      trustJwtSub: authTrustJwtSubFromEnv(),
+    })
+    c.set('userId', userId)
     await next()
   })
 

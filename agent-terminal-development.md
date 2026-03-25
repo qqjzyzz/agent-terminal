@@ -1,8 +1,8 @@
 # Agent Terminal 开发文档
 
 **产品定位：** 内部金融投顾平台的智能终端（对话式 Agent + 可扩展技能与工具）  
-**技术主线：** React + CopilotKit（AG-UI）→ Hono API（Bun）→ OpenCode 沙箱（Docker / MicroVM）  
-**文档版本：** 0.1.3  
+**技术主线：** React + Vite（M1：`fetch` + SSE，事件形态对齐 AG-UI 子集；CopilotKit 列为 M1.5+）→ Hono API（**当前仓库：** Node + `tsx` + `@hono/node-server`，默认 :3000；Bun 仍为可选目标）→ OpenCode 沙箱（Docker / MicroVM）  
+**文档版本：** 0.1.4  
 **状态：** 需求与架构基线（待对接具体内网组件版本号）
 
 ## 目录
@@ -51,8 +51,8 @@
 
 | 层级 | 职责 | 主要技术 |
 |------|------|----------|
-| 浏览器层 | SPA、Copilot 聊天（AG-UI）、技能管理 UI、会话管理 | React、Vite、CopilotKit |
-| 应用层 | REST 编排、AG-UI 运行时适配、SSE 桥接、技能下发、沙箱客户端 | Hono、Bun（建议端口 3000） |
+| 浏览器层 | SPA、类 Copilot 聊天（AG-UI 子集 + SSE）、技能管理 UI、会话管理 | React、Vite；（CopilotKit 集成见 §4.1） |
+| 应用层 | REST 编排、AG-UI 运行时适配、SSE 桥接、技能下发、沙箱客户端 | Hono、**Node（`tsx`）** 或可选 Bun（建议端口 3000） |
 | 沙箱层 | CORS/转发、Agent 内核、工具执行、技能与本地数据 | Bun Proxy（:8080）、OpenCode Server（:4096）、Docker/MicroVM |
 | 外部依赖 | 模型与提示词网关、内网技能目录、可选统一出口 | LLM / Prompt 网关；**AI Marketplace**（产品架构图用语，实现为**内网受控 Git**，见 `SKILLS_GIT_BASE`）；**Stargate**（若采用，见 §2.2） |
 
@@ -91,7 +91,8 @@
 
 ### 4.1 浏览器层
 
-- **CopilotChat：** 基于 AG-UI 与后端交互，支持流式展示与基础会话操作。
+- **CopilotChat：** 目标为基于 AG-UI 与后端交互（CopilotKit 为推荐载体）。**M1 实现：** 自研 React 面板 + `fetch` + `EventSource`，事件名与载荷字段与后端 SSE 对齐，便于后续换挂 CopilotKit。
+- **环境变量：** `VITE_API_BASE_URL`（直连 API 时）、`VITE_AUTH_MODE`（`x_user` / `bearer_mock` / `bearer_env`）、`VITE_SSE_USER_ID`（使用 JWT 时须与 `sub` 一致，因浏览器 SSE 无法带自定义 Header）。详见 `apps/web/.env.example`。
 - **会话管理：** 创建、切换、删除（逻辑删除）会话；会话归属当前登录用户。
 - **技能管理（可 M2 完整化）：** 展示已安装技能；支持触发**安装 / 同步 / 更新 / 卸载**（实际 `git clone`、上传、删除沙箱内技能文件与 `AGENTS.md` 回写由后端 Skills Service 与沙箱路由执行；前端仅发起意图与展示状态）。
 - **开发体验：** 本地 Vite 开发服务器（如 `:5173`），通过环境变量指向 Hono 基地址。
@@ -159,7 +160,7 @@
 
 ## 7. API 设计草案（M1）
 
-以下路径与字段为**开发起点**，OpenAPI 可在仓库中细化；路径前缀 `/api/v1` 可调整。
+以下路径与字段为**开发起点**；**版本化契约**见仓库根目录 [`docs/agent-terminal-openapi.yaml`](docs/agent-terminal-openapi.yaml)（含 M2 技能/MCP/权限扩展）。路径前缀 `/api/v1` 可调整。OpenAPI 与下表冲突时以 OpenAPI 为准（见 §12）。
 
 ### 7.1 REST
 
@@ -172,13 +173,15 @@
 | `POST` | `/api/v1/sessions/:id/messages` | 提交用户消息，触发 Agent（异步，结果走 SSE） |
 | `GET` | `/api/v1/me/sandbox` | 查询当前用户沙箱状态（编排用，可合并至用户信息接口） |
 
-**通用请求头：** `Authorization`（Bearer 或内网网关约定）、`X-Request-Id` 或服务端生成 `trace_id` 并回传。
+**通用请求头：** `Authorization`（`Bearer mock-<userId>` 本地联调；或网关签发的 JWT）、`X-User-Id`（仅本地便捷，**生产以网关身份为准**）、`X-Request-Id` 或服务端生成 `trace_id` 并回传（响应头 `X-Trace-Id`）。
+
+**M1 身份解析（实现）：** `Bearer mock-*` 优先；若设置环境变量 `AUTH_DEV_JWT_SUB=true`，则对 **非 mock** 的 Bearer JWT **仅解析 payload 中的 `sub`（不校验签名，仅供开发/预发）**；否则回退 `X-User-Id`；再否则 `anonymous`。生产必须在网关完成 JWT 校验后再转发可信身份。
 
 ### 7.2 SSE
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢（M1 子集） |
+| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢（M1 子集）；查询参数 `user_id` 为 **开发兜底**（浏览器 `EventSource` 无法携带 `Authorization`） |
 
 **建议事件类型（示例）：** `message.delta`、`message.done`、`tool.start`、`tool.end`、`error`、`permission.request`（若启用人工确认）。
 
@@ -196,14 +199,14 @@ agent-terminal/
 ├── assets/
 │   └── agent-terminal-architecture.png   # 系统架构示意图（与 §2.3 对应）
 ├── apps/
-│   ├── web/          # React + Vite + CopilotKit
-│   └── api/          # Hono + Bun
+│   ├── web/          # React + Vite（M1 自研聊天 UI；CopilotKit 可选后续）
+│   └── api/          # Hono + Node（tsx）或可选 Bun
 ├── packages/         # 可选：共享类型、AG-UI 适配层
 ├── deploy/           # Docker Compose / K8s 清单（视内网规范）
-└── docs/             # 可选：ADR、OpenAPI
+└── docs/             # `agent-terminal-openapi.yaml`（API 契约）
 ```
 
-包管理：前端可用 `pnpm`/`npm`；后端与 Bun 生态一致即可（团队统一一种）。
+包管理：仓库根使用 npm workspaces（`apps/*`）；团队亦可统一为 `pnpm`。后端以 Node 运行为准时可继续用 `tsx`；若迁移 Bun，需同步修订本节与启动脚本。
 
 ---
 
@@ -213,7 +216,11 @@ agent-terminal/
 
 | 变量 | 说明 |
 |------|------|
-| `API_BASE_URL` | 前端指向 Hono |
+| `VITE_API_BASE_URL` | 前端（Vite）指向 Hono 根 URL；留空则走同源 `/api` 代理 |
+| `VITE_AUTH_MODE` / `VITE_DEV_USER` / `VITE_DEV_ACCESS_TOKEN` / `VITE_SSE_USER_ID` | 见 `apps/web/.env.example` |
+| `AUTH_DEV_JWT_SUB` | API：为 `true`/`1` 时解析 JWT `sub`（**不验签**，仅非生产） |
+| `PORT` | API 监听端口（默认 3000） |
+| `API_BASE_URL` | 文档泛称；实现上对应 `VITE_API_BASE_URL` 或反向代理前缀 |
 | `OPENCODE_PROXY_URL` | Hono 指向沙箱 Bun Proxy（按用户解析时可为模板或查询编排服务） |
 | `LLM_GATEWAY_URL` | 仅沙箱或 OpenCode 配置侧可见，不暴露给浏览器 |
 | `SKILLS_GIT_BASE` | 内网技能仓库基地址（只读克隆；与架构图 **AI Marketplace** 为同一受控源） |
@@ -273,3 +280,4 @@ agent-terminal/
 | 0.1.1 | 2026-03-24 | 开发文档移至仓库根目录 `agent-terminal-development.md` |
 | 0.1.2 | 2026-03-24 | 对齐 `stru.jpg`：图示引用、Stargate 接法、AI Marketplace 与内网 Git 用语、环境变量与附录名词 |
 | 0.1.3 | 2026-03-24 | 图示落盘至 `assets/agent-terminal-architecture.png` 并全文改引用；目录（TOC）；技能安装/卸载/同步与 Skills Service、`AGENTS.md` 对称说明；架构图 Marketplace↔SSE 连线释义 |
+| 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；M1 身份（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
