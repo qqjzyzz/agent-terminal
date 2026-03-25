@@ -48,11 +48,20 @@ export function App() {
     setSessions(j.sessions)
   }, [])
 
-  const loadSession = useCallback(async (id: string) => {
+  const loadSession = useCallback(async (id: string): Promise<MessageRow[] | null> => {
     const r = await fetch(`/api/v1/sessions/${id}`, { headers: apiHeaders() })
-    if (!r.ok) return
+    if (!r.ok) {
+      try {
+        const j = (await r.json()) as { message?: string; code?: string }
+        setStatus(`加载会话失败 (${r.status}): ${j.message ?? j.code ?? r.statusText}`)
+      } catch {
+        setStatus(`加载会话失败: HTTP ${r.status}`)
+      }
+      return null
+    }
     const j = (await r.json()) as { messages: MessageRow[] }
     setMessages(j.messages)
+    return j.messages
   }, [])
 
   const refreshSkills = useCallback(async () => {
@@ -189,6 +198,9 @@ export function App() {
     const text = draft.trim()
     setDraft('')
     setStreaming('')
+    const before = await loadSession(activeId)
+    const assistantBefore = (before ?? []).filter((m) => m.role === 'assistant').length
+
     const r = await fetch(`/api/v1/sessions/${activeId}/messages`, {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
@@ -202,6 +214,18 @@ export function App() {
     const sv = j.skill_versions && Object.keys(j.skill_versions).length ? JSON.stringify(j.skill_versions) : ''
     await loadSession(activeId)
     setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
+
+    // 不依赖 SSE：Vite 代理可能缓冲 EventSource，导致收不到 message.done 从而永远不刷新列表
+    const deadline = Date.now() + 45_000
+    while (Date.now() < deadline) {
+      await new Promise((res) => setTimeout(res, 450))
+      const msgs = await loadSession(activeId)
+      if (!msgs) break
+      if (msgs.filter((m) => m.role === 'assistant').length > assistantBefore) {
+        setStatus(sv ? `已回复；技能版本 ${sv}` : '已回复')
+        break
+      }
+    }
   }
 
   async function installSkill() {

@@ -72,9 +72,14 @@ function extractAssistantText(body: unknown): string {
   for (const raw of o.parts) {
     if (!raw || typeof raw !== 'object') continue
     const p = raw as { type?: string; text?: string; ignored?: boolean; synthetic?: boolean }
-    if (p.type !== 'text') continue
-    if (p.ignored || p.synthetic) continue
-    if (typeof p.text === 'string' && p.text) chunks.push(p.text)
+    if (p.type === 'text') {
+      if (p.ignored || p.synthetic) continue
+      if (typeof p.text === 'string' && p.text) chunks.push(p.text)
+      continue
+    }
+    if (p.type === 'reasoning' && typeof p.text === 'string' && p.text.trim()) {
+      chunks.push(p.text)
+    }
   }
   return chunks.join('')
 }

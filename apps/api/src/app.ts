@@ -269,13 +269,20 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     const session = store.getSession(id, userId)
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
 
+    // Reduce buffering when dev proxy (e.g. Vite) sits in front of SSE.
+    c.header('X-Accel-Buffering', 'no')
+
     return streamSSE(c, async (stream) => {
       const traceId = c.get('traceId')
       const unsub = hub.subscribe(id, async (payload) => {
-        await stream.writeSSE({
-          event: payload.event,
-          data: JSON.stringify(payload.data),
-        })
+        try {
+          await stream.writeSSE({
+            event: payload.event,
+            data: JSON.stringify(payload.data),
+          })
+        } catch (e) {
+          console.error('sse write failed', e)
+        }
       })
 
       const hb = setInterval(() => {
