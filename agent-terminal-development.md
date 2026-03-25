@@ -2,8 +2,8 @@
 
 **产品定位：** 内部金融投顾平台的智能终端（对话式 Agent + 可扩展技能与工具）  
 **技术主线：** React + Vite（M1：`fetch` + SSE，事件形态对齐 AG-UI 子集；CopilotKit 列为 M1.5+）→ Hono API（**当前仓库：** Node + `tsx` + `@hono/node-server`，默认 :3000；Bun 仍为可选目标）→ OpenCode 沙箱（Docker / MicroVM）  
-**文档版本：** 0.1.5  
-**状态：** 需求与架构基线（待对接具体内网组件版本号）
+**文档版本：** 0.1.7  
+**状态：** M1 对话与技能链路按架构图收敛为真实流程（禁用 mock/fixtures）；
 
 ## 目录
 
@@ -60,9 +60,9 @@
 
 1. 用户在浏览器输入 → 经 HTTP / AG-UI 至 Hono。
 2. Hono 校验身份、解析会话、解析用户与沙箱绑定关系。
-3. Hono 通过 OpenCodeClient 调用沙箱侧 Bun Proxy → OpenCode Server。
+3. Hono 通过 OpenCodeClient 调用沙箱侧 Bun Proxy → OpenCode Server（**对话主链路默认路径**）。
 4. OpenCode 经内部 LLM 网关决策并执行工具（Bash / 文件 / MCP 等）。
-5. 执行过程与结果通过 **SSE 事件流** 返回应用层，再推送至前端。
+5. 执行过程与结果通过 **SSE 事件流** 返回应用层，再推送至前端；M1 对话不再依赖 mock agent。
 6. 技能变更经 Skills Service：向内网技能源 **`git clone`**（架构图中 **AI Marketplace**）→ 校验 → **`SKILL.md` 等上传**至沙箱 `.claude/skills/`，并与 `AGENTS.md` 同步策略一致；卸载则删除沙箱内对应技能产物并回写 `AGENTS.md`（与安装对称，见 §4.2）。
 7. **Stargate（可选）：** 若内网要求经统一通道透出，沙箱内 **工具执行**与 **SSE 事件流**可按约定接入 Stargate（如消息、可观测或部署面能力，以实现为准）；**主路径**仍为 Bun Proxy ↔ Hono ↔ 浏览器，与 [`assets/agent-terminal-architecture.png`](assets/agent-terminal-architecture.png) 一致。
 8. **架构图与 AI Marketplace / SSE：** 产品架构图上 **AI Marketplace** 与 **SSE 事件流**之间的连线多表示目录侧消费、可观测或运营统计等能力，**非聊天主路径必经步骤**；是否实现、对接协议以内网规范为准，避免将图示理解为「所有 SSE 必须经 Marketplace」。
@@ -93,7 +93,7 @@
 ### 4.1 浏览器层
 
 - **CopilotChat：** 目标为基于 AG-UI 与后端交互（CopilotKit 为推荐载体）。**M1 实现：** 自研 React 面板 + `fetch` + `EventSource`，事件名与载荷字段与后端 SSE 对齐，便于后续换挂 CopilotKit。
-- **环境变量：** `VITE_API_BASE_URL`（直连 API 时）、`VITE_AUTH_MODE`（`x_user` / `bearer_mock` / `bearer_env`）、`VITE_SSE_USER_ID`（使用 JWT 时须与 `sub` 一致，因浏览器 SSE 无法带自定义 Header）。详见 `apps/web/.env.example`。
+- **环境变量：** `VITE_API_BASE_URL`（直连 API 时）、`VITE_AUTH_MODE`（`bearer_env`，生产/联调统一 JWT）、`VITE_SSE_USER_ID`（须与 JWT `sub` 一致，因浏览器 SSE 无法带自定义 Header）。详见 `apps/web/.env.example`。
 - **会话管理：** 创建、切换、删除（逻辑删除）会话；会话归属当前登录用户。
 - **技能管理（可 M2 完整化）：** 展示已安装技能；支持触发**安装 / 同步 / 更新 / 卸载**（实际 `git clone`、上传、删除沙箱内技能文件与 `AGENTS.md` 回写由后端 Skills Service 与沙箱路由执行；前端仅发起意图与展示状态）。
 - **开发体验：** 本地 Vite 开发服务器（如 `:5173`），通过环境变量指向 Hono 基地址。
@@ -101,6 +101,7 @@
 ### 4.2 应用层（Hono）
 
 - **REST API：** 用户会话 CRUD、消息提交、MCP 相关注册/配置（与内网策略一致）。
+- **对话执行（现状）：** `POST /api/v1/sessions/:id/messages` 强制走 OpenCode（Bun Proxy → OpenCode Server）；OpenCode 不可用时直接返回错误并记录审计，禁止降级 mock。
 - **AG-UI 运行时：** 将前端 AG-UI 消息与 OpenCode Agent 输入输出做适配（含错误码映射）。
 - **EventBus：** SSE 订阅与推送；权限类事件（如工具执行前确认）的桥接与超时策略。
 - **Skills Service：** 内网 `git clone` → `SKILL.md` 等校验 → 经 Bun Proxy **`/skill/*` 等路径**上传至对应用户沙箱 `.claude/skills/`；**卸载**时调用沙箱侧删除约定接口或等价操作，并保证 `AGENTS.md` 与当前技能集合一致；失败可重试与告警。
@@ -174,15 +175,24 @@
 | `POST` | `/api/v1/sessions/:id/messages` | 提交用户消息，触发 Agent（异步，结果走 SSE） |
 | `GET` | `/api/v1/me/sandbox` | 查询当前用户沙箱状态（编排用，可合并至用户信息接口） |
 
-**通用请求头：** `Authorization`（`Bearer mock-<userId>` 本地联调；或网关签发的 JWT）、`X-User-Id`（仅本地便捷，**生产以网关身份为准**）、`X-Request-Id` 或服务端生成 `trace_id` 并回传（响应头 `X-Trace-Id`）。
+**通用请求头：** `Authorization`（网关签发 JWT，必填）、`X-Request-Id` 或服务端生成 `trace_id` 并回传（响应头 `X-Trace-Id`）。
 
-**M1 身份解析（实现）：** `Bearer mock-*` 优先；若设置环境变量 `AUTH_DEV_JWT_SUB=true`，则对 **非 mock** 的 Bearer JWT **仅解析 payload 中的 `sub`（不校验签名，仅供开发/预发）**；否则回退 `X-User-Id`；再否则 `anonymous`。生产必须在网关完成 JWT 校验后再转发可信身份。
+**M1 身份解析（实现）：** 生产与联调统一以网关 JWT 身份为准；开发/预发仅允许 `AUTH_DEV_JWT_SUB=true` 的 JWT `sub` 解析模式（不验签，仅内网受控环境），不再保留 `Bearer mock-*` 或 `X-User-Id` 兜底身份路径。
+
+### 7.4 接口实现现状（2026-03）
+
+| 接口域 | 当前主实现 | 说明 |
+|------|------|------|
+| 会话与消息（`/sessions*`） | **OpenCode-only** | 对话链路（消息提交 + SSE 回传）固定走 OpenCode，不提供 mock 分支 |
+| 权限确认（`/sessions/:id/permissions/resolve`） | OpenCode-only | 回写 OpenCode pending permission；OpenCode 不可用时返回错误并记录审计 |
+| 技能目录/安装/同步（`/skills*`） | 内网 Git 真实实现 | 目录固定来源 `SKILLS_GIT_BASE`，安装/同步/卸载均落到沙箱 `.claude/skills/` 与 `AGENTS.md` 同步 |
+| MCP 注册（`/mcp/servers*`） | 生产化实现中 | 当前可联调，需补齐鉴权、持久化与沙箱侧一致性策略（不引入模拟数据） |
 
 ### 7.2 SSE
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢（M1 子集）；查询参数 `user_id` 为 **开发兜底**（浏览器 `EventSource` 无法携带 `Authorization`） |
+| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢（M1 子集）；身份由登录态与会话归属校验，不使用模拟参数 |
 
 **建议事件类型（示例）：** `message.delta`、`message.done`、`tool.start`、`tool.end`、`error`、`permission.request`（若启用人工确认）。
 
@@ -219,19 +229,23 @@ agent-terminal/
 | 变量 | 说明 |
 |------|------|
 | `VITE_API_BASE_URL` | 前端（Vite）指向 Hono 根 URL；留空则走同源 `/api` 代理 |
-| `VITE_AUTH_MODE` / `VITE_DEV_USER` / `VITE_DEV_ACCESS_TOKEN` / `VITE_SSE_USER_ID` | 见 `apps/web/.env.example` |
+| `VITE_AUTH_MODE` / `VITE_DEV_ACCESS_TOKEN` / `VITE_SSE_USER_ID` | 见 `apps/web/.env.example`（联调使用真实 JWT，不使用 mock token） |
 | `AUTH_DEV_JWT_SUB` | API：为 `true`/`1` 时解析 JWT `sub`（**不验签**，仅非生产） |
 | `PORT` | API 监听端口（默认 3000） |
 | `API_BASE_URL` | 文档泛称；实现上对应 `VITE_API_BASE_URL` 或反向代理前缀 |
-| `OPENCODE_PROXY_URL` | Hono 指向沙箱 Bun Proxy（按用户解析时可为模板或查询编排服务） |
+| `OPENCODE_BASE_URL` / `OPENCODE_DIRECTORY` | API 直连 OpenCode 服务地址与工作目录（两者同时设置才启用真实链路） |
+| `OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD` | OpenCode Basic Auth（启用服务认证时使用；本地可留空） |
+| `KIMI_API_KEY` | Moonshot/Kimi 凭证（由 OpenCode 读取；建议放在本地 `.env`） |
 | `LLM_GATEWAY_URL` | 仅沙箱或 OpenCode 配置侧可见，不暴露给浏览器 |
 | `SKILLS_GIT_BASE` | 内网技能仓库基地址（只读克隆；与架构图 **AI Marketplace** 为同一受控源） |
 | `STARGATE_*`（示例） | 若启用 Stargate，按内网规范配置端点与认证；未启用则可忽略 |
 
 ### 9.2 本地开发
 
-- `docker compose` 拉起沙箱镜像（或与内网开发集群 VPN 联调）。
-- Hono 与 Vite 分进程运行；CORS 允许本地前端源。
+- 启动 OpenCode（默认 `http://127.0.0.1:4096`）后，再启动 API 与 Web。
+- API 通过 `apps/api/.env` 中 `OPENCODE_BASE_URL` + `OPENCODE_DIRECTORY` 启用真实链路；M1 联调与验收仅接受该链路，不提供 mock/fixture 路径。
+- 若使用 Moonshot，可在项目根新增 `.opencode/opencode.jsonc` 配置自定义 provider（`baseURL: https://api.moonshot.cn/v1`，`apiKey: {env:KIMI_API_KEY}`）。
+- 联调前先验证：`GET /api/v1/me/sandbox` 返回 `status: "opencode"` 且 `base_url` 指向有效沙箱端点；若非 `opencode` 状态，应阻断提测。
 
 ---
 
@@ -239,7 +253,7 @@ agent-terminal/
 
 | 阶段 | 目标 | 验收要点 |
 |------|------|----------|
-| **M1** | 竖切：登录用户 → 会话 → 消息 → 用户专属沙箱 → SSE 回前端 | 端到端演示；`trace_id` 贯穿；可 mock 沙箱先行 |
+| **M1** | 竖切：登录用户 → 会话 → 消息 → 用户专属沙箱 → SSE 回前端 | 端到端演示；`trace_id` 贯穿；仅允许真实 OpenCode 链路 |
 | **M2** | EventBus 完善、Skills Service 全流程、MCP 登记与权限确认 | 内网技能发布流水线打通；审计字段齐全 |
 | **M3** | 规模化部署、可观测性、沙箱自动回收与高可用 | 与运维 SLA 对齐；压力与故障演练 |
 
@@ -284,3 +298,5 @@ agent-terminal/
 | 0.1.3 | 2026-03-24 | 图示落盘至 `assets/agent-terminal-architecture.png` 并全文改引用；目录（TOC）；技能安装/卸载/同步与 Skills Service、`AGENTS.md` 对称说明；架构图 Marketplace↔SSE 连线释义 |
 | 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；M1 身份（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
 | 0.1.5 | 2026-03-25 | 架构图升级：`agent-terminal-architecture.svg` 与 `stru.jpg` 四层与数据流细节对齐；PNG 由 SVG 导出；§2.3 维护说明更新 |
+| 0.1.6 | 2026-03-25 | 对齐当前实现：明确对话链路 OpenCode-first；补充接口实现现状矩阵；收敛文档中 mock 语义为“兜底/过渡” |
+| 0.1.7 | 2026-03-25 | 按架构图收敛为真实流程：禁用 mock/fixtures；认证、会话消息、SSE、技能目录与本地联调统一为 OpenCode + 内网 Git 主路径 |

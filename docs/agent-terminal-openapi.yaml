@@ -4,7 +4,7 @@ info:
   description: |
     Hono 应用层 REST + SSE（M1 基线；含 M2 技能/MCP/权限扩展）。
     权威契约：与本文件冲突时以本文件为准，并回写 `agent-terminal-development.md` §7。
-  version: 0.2.0
+  version: 0.2.2
 
 servers:
   - url: http://127.0.0.1:3000
@@ -133,7 +133,7 @@ paths:
       - $ref: '#/components/parameters/SessionId'
     post:
       tags: [sessions]
-      summary: Resolve pending tool permission (OpenCode / mock)
+      summary: Resolve pending tool permission (OpenCode-only)
       requestBody:
         required: true
         content:
@@ -172,13 +172,6 @@ paths:
   /api/v1/sessions/{id}/events:
     parameters:
       - $ref: '#/components/parameters/SessionId'
-      - name: user_id
-        in: query
-        description: |
-          Dev fallback when EventSource cannot send `Authorization` / `X-User-Id`.
-          Must match resolved user identity (e.g. JWT `sub`).
-        schema:
-          type: string
     get:
       tags: [sse]
       summary: SSE event stream
@@ -195,7 +188,7 @@ paths:
   /api/v1/me/sandbox:
     get:
       tags: [sandbox]
-      summary: Current user sandbox / OpenCode health
+      summary: Current user sandbox and OpenCode health (chat path is OpenCode-only)
       responses:
         '200':
           description: OK
@@ -224,7 +217,7 @@ paths:
   /api/v1/skills/catalog:
     get:
       tags: [skills]
-      summary: List installable skills (local catalog / fixtures in dev)
+      summary: List installable skills from controlled internal Git catalog
       responses:
         '200':
           description: OK
@@ -290,7 +283,7 @@ paths:
   /api/v1/skills/sync:
     post:
       tags: [skills]
-      summary: Sync all installed skills (bump versions in mock)
+      summary: Sync installed skills to sandbox (.claude/skills + AGENTS.md)
       responses:
         '200':
           description: OK
@@ -473,10 +466,6 @@ components:
       type: http
       scheme: bearer
       description: |
-        Optional. `Bearer mock-<userId>` for local dev; or JWT when `AUTH_DEV_JWT_SUB` is enabled
-        (**decode `sub` only — not signature verification; dev/staging only**).
-    UserIdHeader:
-      type: apiKey
-      in: header
-      name: X-User-Id
-      description: Local dev convenience when not using Bearer identity.
+        Gateway-issued JWT is required.
+        When `AUTH_DEV_JWT_SUB` is enabled, API may decode JWT `sub` without signature verification
+        (**dev/staging only; production must verify JWT at gateway**).
