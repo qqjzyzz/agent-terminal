@@ -73,6 +73,7 @@ export function App() {
   const [messages, setMessages] = useState<MessageRow[]>([])
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState('')
+  const [aborting, setAborting] = useState(false)
   const [sandbox, setSandbox] = useState('')
   const [status, setStatus] = useState('')
   const [catalog, setCatalog] = useState<CatalogRow[]>([])
@@ -357,6 +358,26 @@ export function App() {
       }
     }, safetyPollDelay)
     sendSeqRef.current === seq || clearTimeout(timer)
+  }
+
+  async function abortGeneration() {
+    if (!activeId || aborting) return
+    setAborting(true)
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/abort`), {
+        method: 'POST',
+        headers: apiHeaders(),
+      })
+      if (r.ok) {
+        setStatus('已停止生成')
+      } else {
+        setStatus('停止失败')
+      }
+    } catch {
+      setStatus('停止请求失败')
+    } finally {
+      setAborting(false)
+    }
   }
 
   async function installLocalSkill() {
@@ -758,13 +779,24 @@ export function App() {
                 style={{ flex: 1, padding: '10px 12px', borderRadius: 6, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
                 placeholder={activeId ? '输入消息…' : '先选择会话'}
                 value={draft}
-                disabled={!activeId}
+                disabled={!activeId || !!streaming}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), void send())}
               />
-              <button type="button" disabled={!activeId} onClick={() => void send()}>
-                发送
-              </button>
+              {streaming ? (
+                <button
+                  type="button"
+                  disabled={aborting}
+                  onClick={() => void abortGeneration()}
+                  style={{ background: '#c0392b', color: '#fff', border: 'none', borderRadius: 6, padding: '10px 16px', cursor: aborting ? 'wait' : 'pointer' }}
+                >
+                  {aborting ? '停止中…' : '停止'}
+                </button>
+              ) : (
+                <button type="button" disabled={!activeId} onClick={() => void send()}>
+                  发送
+                </button>
+              )}
             </div>
           </>
         )}

@@ -11,6 +11,7 @@ import {
   opencodeCreateSession,
   opencodeGlobalHealth,
   opencodePermissionReply,
+  opencodeAbortSession,
 } from './opencode-client.js'
 import { opencodeListSessionMessages } from './opencode-messages.js'
 import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
@@ -271,6 +272,24 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       session_id: id,
       sandbox_id: session.sandbox_id,
     })
+  })
+
+  app.post('/api/v1/sessions/:id/abort', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    const cfg = readOpencodeConfig()
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+    const ocId = session.message_source === 'opencode' ? session.session_id : session.opencode_session_id
+    if (!ocId) return err(c, 409, 'NO_ACTIVE_SESSION', 'no OpenCode session to abort')
+    try {
+      await opencodeAbortSession(cfg, ocId)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'ABORT_FAILED', msg)
+    }
+    return c.json({ ok: true, trace_id: c.get('traceId'), session_id: id })
   })
 
   app.get('/api/v1/sessions/:id/events', async (c) => {

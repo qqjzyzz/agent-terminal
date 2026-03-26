@@ -299,3 +299,10 @@ export async function opencodePermissionReply(
 ): Promise<void> {
   await opencodeJson(cfg, 'POST', `/permission/${encodeURIComponent(requestId)}/reply`, { reply })
 }
+
+export async function opencodeAbortSession(
+  cfg: OpencodeClientConfig,
+  sessionId: string,
+): Promise<void> {
+  await opencodePostEmpty(cfg, `/session/${encodeURIComponent(sessionId)}/abort`)
+}
