@@ -640,10 +640,13 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     // CopilotKit's single-route protocol wraps the real payload inside
     // { method, params, body }.  The AG-UI RunAgentInputSchema requires
     // threadId and runId — inject defaults when the frontend omits them.
+    // Both agent/run and agent/connect validate with RunAgentInputSchema.
     if (raw.method === 'POST') {
       try {
         const envelope = await raw.clone().json()
-        if (envelope?.method === 'agent/run' && typeof envelope.body === 'object' && envelope.body) {
+        const needsPatch = (envelope?.method === 'agent/run' || envelope?.method === 'agent/connect')
+          && typeof envelope.body === 'object' && envelope.body
+        if (needsPatch) {
           let patched = false
           if (!envelope.body.threadId) { envelope.body.threadId = crypto.randomUUID(); patched = true }
           if (!envelope.body.runId)    { envelope.body.runId    = crypto.randomUUID(); patched = true }
