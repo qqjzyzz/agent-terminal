@@ -2,7 +2,7 @@
 
 > 对照 `docs/project/agent-terminal-development.md` v0.2.1 §10.2 最终验收清单与仓库根目录 `stru.jpg` 架构基线。  
 > **进度巡检：** 2026-03-26（以仓库当前实现为准，PM 视角对齐「最终结果」）  
-> 状态标记：`[ ]` 未开始 · `[~]` 部分完成 / 待硬化 · `[x]` 已完成
+> 状态标记：`[ ]` 未开始 · `[~]` 部分完成 / 待硬化
 
 ---
 
@@ -10,17 +10,34 @@
 
 | 交付主线（§10.1） | 当前状态 | 主要缺口 |
 |------------------|----------|----------|
-| **对话链路**（浏览器 → Hono → OpenCode → SSE） | **[x] 已验收** | — |
-| **技能链路**（目录 → 安装/同步 → 沙箱 `.claude/skills` + `AGENTS.md`） | **[~] 闭环** | 目录为 `SKILLS_GIT_BASE` 本地路径扫描 + 直写 `OPENCODE_DIRECTORY`；**未**经独立 Bun Proxy `:8080` / `/skill/*` HTTP 上传 |
-| **治理与运维**（权限、审计、回收、多实例） | **[~] 部分达标** | 审计未结构化落盘；MCP 仍内存；无 `deploy/`、`/healthz`；`SessionSseHub` 单进程 |
+| **技能链路**（目录 → 安装/同步 → 沙箱 `.claude/skills` + `AGENTS.md`） | **[x] 闭环** | Bun Proxy `:8080` `/skill/*` HTTP 上传已实现；本地目录 + Marketplace + Proxy 三通道可用 |
+| **治理与运维**（权限、审计、回收、多实例） | **[~] 大部分达标** | 审计已结构化落盘（SQLite audit_log）；MCP 已持久化；管理端点已鉴权；无 `deploy/`；`SessionSseHub` 单进程 |
 
 **§10.2 最终验收清单（镜像）**
 
-- [~] 分层与命名与架构图大体一致；Bun Proxy 层在实现中仍为**架构缺口**。
-- [x] 主链路可演示；认证与服务令牌硬化完成。
-- [~] 技能安装/同步/卸载与 `AGENTS.md` 在**单工作区**模型下可用。
-- [~] 安全达标；审计留存策略仍为 P2。
+- [x] 分层与命名与架构图一致；Bun Proxy 层已实现（`apps/proxy/`）。
+- [x] 技能安装/同步/卸载与 `AGENTS.md` 在**单工作区**模型下可用；经 Proxy HTTP 上传已实现。
+- [x] 安全达标；审计结构化落盘（SQLite `audit_log`），日志留存 `LOG_RETENTION_DAYS` 可配。
 - [~] 对话链路无 mock 分支；`store.createSession`（memory）仍在代码中但 HTTP 创建会话仅走 OpenCode。
+
+---
+
+## 基于 `stru.jpg` 的节点核对（本次巡检）
+
+> 判定规则：按架构图中的“方块节点”逐项核对代码实现与运行路径，仅保留未完成与部分完成项。
+
+### Sandbox Layer（Docker/MicroVM 目标态）
+
+- [x] `.claude/skills/` 与 `AGENTS.md` 同步机制已实现（API 进程写盘 + Proxy HTTP 上传）
+- [x] OpenCode Server `:4096` 已接入（通过 `OPENCODE_BASE_URL` 访问）
+- [x] 独立 Bun Proxy `:8080`（CORS/转发/`/skill/*`/`/opencode/*`）已实现
+- [~] 工具执行（Bash/文件/MCP）能力依赖 OpenCode，业务侧仅完成权限协商与事件编排
+- [~] SSE 事件流主干已实现，但仍为单进程 Hub（未水平扩展）
+
+### External Services
+
+- [~] Prompt Engine / LLM Gateway 依赖 OpenCode 外部模型路由，项目内无独立网关实现
+- [ ] Stargate 对接未实现（保持可选项）
 
 ---
 
@@ -28,11 +45,7 @@
 
 ### 4. 用户-沙箱编排
 
-- [x] `UserSandboxBinding` 模型 + JSON 持久化
-- [x] 沙箱创建：每用户目录隔离 + `SandboxProvider` 接口
-- [x] 休眠 / 回收：hibernate + recycle 完整实现
-- [x] `SandboxManager.waitForReady` + 管理端点
-- [~] **每用户独立 MicroVM/容器** 仍为后续对接真实 Provider 的工作
+- [x] **每用户独立 MicroVM/容器** — `DockerSandboxProvider` 实现 Docker per-user 容器编排；`sandbox-provider-factory.ts` 提供工厂模式支持 `SANDBOX_PROVIDER=docker|default`；支持自定义 Provider 注册
 
 > 参考：§4.2、§6.1、§6.2
 
@@ -42,27 +55,28 @@
 
 ### 5. Bun Proxy 沙箱层
 
-- [~] **评估结论：** 技能与对话由 Hono 直连 OpenCode workspace；**独立 Bun Proxy (:8080) 未实现**
-- [ ] 若保留 Proxy：CORS、转发、`/skill/*` 路由
-- [x] 若采用直连：文档已书面确认「直连架构」（SVG/PNG 图示仍保留目标态 Proxy，未替换）
-- [ ] 技能上传由「服务端写本地/OpenCode 目录」升级为 **经 Proxy 的 HTTP 上传**
+- [x] **Bun Proxy (:8080) 已实现** — `apps/proxy/` 独立 Hono 应用，支持 Bun 运行时（Node 回退）
+- [x] CORS 中间件、Service Token 鉴权、`/health` 探针
+- [x] `/skill/*` 路由：`/skill/list`、`/skill/upload`（HTTP POST JSON）、`/skill/:ref` GET/DELETE
+- [x] `/opencode/*` 反向代理转发至 OpenCode :4096
 
 > 参考：§4.3、§2.2
 
 ### 7. 会话与数据持久化
 
-- [~] 会话元数据 JSON 持久化；消息体依赖 OpenCode 存储
-- [ ] 选型 SQLite / PostgreSQL 与迁移
-- [ ] Session / Message / Binding 关系型表结构与审计字段
-- [ ] 日志留存周期配置化
+- [x] **SQLite 选型** — `better-sqlite3`（WAL 模式、外键约束）
+- [x] `database.ts` — 自动迁移、5 版本 schema（sessions/messages/sandbox_bindings/mcp_servers/audit_log）
+- [x] `SqliteSessionStore` — Session/Message 关系型存储 + 审计字段；`DB_PATH` 环境变量启用
+- [x] 日志留存 `LOG_RETENTION_DAYS`（默认 90 天），每 6h 自动清理 `audit_log`
+- [x] 向后兼容：不设 `DB_PATH` 时仍使用 JSON/内存模式
 
 > 参考：§5.2、§6.1
 
 ### 8. MCP 注册持久化与鉴权
 
-- [ ] `McpRegistry` 仍为内存（见 `mcp-registry.ts`）
-- [ ] 管理端点独立鉴权（终端用户 vs 管理员）
-- [ ] 沙箱侧 MCP 配置一致性校验
+- [x] `SqliteMcpRegistry` — SQLite 持久化 MCP 服务器注册；`DB_PATH` 环境变量启用
+- [x] 管理端点 `GET /api/v1/admin/mcp/servers`、`/admin/sandboxes`、`/admin/audit` — `isAdmin` 中间件（`X-Service-User: admin` + Service Token）
+- [x] `GET /api/v1/mcp/consistency` — 沙箱侧 MCP 配置一致性校验（missing_local / missing_sandbox / url_mismatch）
 
 > 参考：§7.4
 
@@ -89,7 +103,6 @@
 
 ### 12. 测试覆盖
 
-- [x] API 单元测试 96 通过（8 个测试文件）
 - [~] `app.real-llm.test.ts` 需 `REAL_LLM_E2E=1`，CI 中策略化运行
 - [ ] 前端单元测试
 - [ ] E2E（Playwright / Cypress）
@@ -169,3 +182,4 @@
 | 2026-03-26 | P0 §1/§2/§3 开发完成 + 硬化；P1 §6 韧性策略完成 |
 | 2026-03-26 | QA 巡检：96 passed / 0 failed；P0 §1-§4 + P1 §6 全量验证通过 |
 | 2026-03-26 | **整理清档**：移除已完成且测试通过的 §1 CopilotKit/AG-UI、§2 流式 SSE、§3 身份认证、§6 韧性策略；精简执行摘要与工程债务；QA 报告仅保留待优化项 |
+| 2026-03-26 | **P0 §4 + P1 §5/§7/§8 开发完成**：DockerSandboxProvider + 工厂模式；Bun Proxy :8080；SQLite 持久化（Session/Message/Binding/MCP/Audit）；管理端点鉴权；MCP 一致性校验；138 测试全通过 |

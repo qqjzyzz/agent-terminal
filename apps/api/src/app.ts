@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
+import type { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
 import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
@@ -17,10 +18,13 @@ import { opencodeListSessionMessages } from './opencode-messages.js'
 import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
+import type { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
 import type { SandboxManager } from './sandbox-binding.js'
 import { resolvePermissionDecision } from './permissions.js'
 import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken, getServiceToken } from './auth-context.js'
 import { handleAgUiRequest } from './agui-adapter.js'
+import { writeAuditLog } from './database.js'
+import type { DB } from './database.js'
 import {
   CopilotRuntime,
   ExperimentalEmptyAdapter,
@@ -31,6 +35,7 @@ import { HttpAgent } from '@ag-ui/client'
 export type AppVariables = {
   traceId: string
   userId: string
+  isAdmin: boolean
 }
 
 const HEARTBEAT_MS = 15_000
@@ -46,7 +51,7 @@ export interface CreateAppOptions {
   corsOrigins?: string[]
 }
 
-export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager) {
+export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
   const app = new Hono<{ Variables: AppVariables }>()
 
   const corsOrigins = opts?.corsOrigins ?? parseCorsOrigins()
@@ -73,6 +78,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     if (serviceToken && validateServiceToken(serviceToken)) {
       const svcUser = c.req.header('X-Service-User') || 'service'
       c.set('userId', svcUser)
+      c.set('isAdmin', svcUser === 'admin')
       await next()
       return
     }
@@ -87,6 +93,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       return c.json({ code: 'UNAUTHORIZED', message: 'valid bearer jwt required', trace_id: c.get('traceId') }, 401)
     }
     c.set('userId', userId)
+    c.set('isAdmin', false)
     await next()
   })
 
@@ -631,6 +638,68 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     runtime: copilotRuntime,
     serviceAdapter: new ExperimentalEmptyAdapter(),
     endpoint: '/api/v1/copilotkit',
+  })
+
+  // ── MCP consistency check (P1 §8) ──
+  app.get('/api/v1/mcp/consistency', async (c) => {
+    const userId = c.get('userId')
+    const cfg = readOpencodeConfig()
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+
+    const sqliteMcp = mcp as SqliteMcpRegistry | McpRegistry
+    if (!('checkConsistency' in sqliteMcp)) {
+      return err(c, 503, 'SQLITE_REQUIRED', 'MCP consistency check requires SQLite persistence (set DB_PATH)')
+    }
+
+    try {
+      const fromConfig = await opencodeMcpListServers(cfg)
+      const sandboxServers = fromConfig.map((s) => ({ name: s.name, url: s.url }))
+      const result = (sqliteMcp as SqliteMcpRegistry).checkConsistency(userId, sandboxServers)
+      return c.json({ ...result, trace_id: c.get('traceId') })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'OPENCODE_MCP_FAILED', msg)
+    }
+  })
+
+  // ── Admin endpoints (P1 §8 management auth) ──
+
+  const requireAdmin = (c: any): Response | null => {
+    if (!c.get('isAdmin')) {
+      return c.json({ code: 'FORBIDDEN', message: 'admin access required', trace_id: c.get('traceId') }, 403)
+    }
+    return null
+  }
+
+  app.get('/api/v1/admin/mcp/servers', async (c) => {
+    const denied = requireAdmin(c)
+    if (denied) return denied
+
+    const sqliteMcp = mcp as SqliteMcpRegistry | McpRegistry
+    if ('listAll' in sqliteMcp) {
+      return c.json({ servers: (sqliteMcp as SqliteMcpRegistry).listAll(), trace_id: c.get('traceId') })
+    }
+    return err(c, 503, 'SQLITE_REQUIRED', 'admin MCP listing requires SQLite persistence')
+  })
+
+  app.get('/api/v1/admin/sandboxes', async (c) => {
+    const denied = requireAdmin(c)
+    if (denied) return denied
+    if (!sandboxMgr) return err(c, 503, 'NO_SANDBOX_MGR', 'sandbox manager not configured')
+    return c.json({ bindings: sandboxMgr.listBindings(), trace_id: c.get('traceId') })
+  })
+
+  app.get('/api/v1/admin/audit', async (c) => {
+    const denied = requireAdmin(c)
+    if (denied) return denied
+    if (!db) return err(c, 503, 'SQLITE_REQUIRED', 'audit log requires SQLite persistence')
+
+    const limit = Math.min(Number(c.req.query('limit')) || 100, 1000)
+    const offset = Number(c.req.query('offset')) || 0
+    const rows = db.prepare(
+      'SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ? OFFSET ?',
+    ).all(limit, offset)
+    return c.json({ entries: rows, limit, offset, trace_id: c.get('traceId') })
   })
 
   app.all('/api/v1/copilotkit', async (c) => {

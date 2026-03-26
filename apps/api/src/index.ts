@@ -4,13 +4,17 @@ import { serve } from '@hono/node-server'
 import { config as loadEnv } from 'dotenv'
 import { createApp } from './app.js'
 import { SessionStore } from './store.js'
+import { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
 import { SkillRegistry } from './skill-registry.js'
 import { SkillsService } from './skills-service.js'
 import { McpRegistry } from './mcp-registry.js'
+import { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
 import { readOpencodeConfig } from './opencode-client.js'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SandboxManager } from './sandbox-binding.js'
+import { createSandboxProvider, currentProviderType } from './sandbox-provider-factory.js'
+import { openDatabase, pruneAuditLog } from './database.js'
 import { ensureServiceToken } from './auth-context.js'
 import { MarketplaceClient } from './marketplace-client.js'
 
@@ -25,16 +29,42 @@ if (!catalogRoot && !marketplaceUrl) {
 ensureServiceToken()
 
 const ocCfg = readOpencodeConfig()
-const defaultPersist = ocCfg ? path.join(__dirname, '../data/agent-sessions.json') : undefined
-const persistPath = process.env.AGENT_SESSION_STORE_JSON?.trim() || defaultPersist
 
-const store = new SessionStore(persistPath)
+// ── Persistence: SQLite when DB_PATH is set, else legacy JSON ──
+const dbPath = process.env.DB_PATH?.trim()
+const db = dbPath ? openDatabase(dbPath) : null
+
+let store: SessionStore | SqliteSessionStore
+let mcp: McpRegistry | SqliteMcpRegistry
+
+if (db) {
+  store = new SqliteSessionStore(db)
+  mcp = new SqliteMcpRegistry(db)
+  console.log(`[db] SQLite persistence: ${dbPath}`)
+
+  // Periodic audit log pruning (every 6 hours)
+  setInterval(() => {
+    try {
+      const pruned = pruneAuditLog(db)
+      if (pruned > 0) console.log(`[db] pruned ${pruned} expired audit log entries`)
+    } catch (e) {
+      console.warn('[db] audit prune error', e)
+    }
+  }, 6 * 3600_000)
+} else {
+  const defaultPersist = ocCfg ? path.join(__dirname, '../data/agent-sessions.json') : undefined
+  const persistPath = process.env.AGENT_SESSION_STORE_JSON?.trim() || defaultPersist
+  store = new SessionStore(persistPath)
+  mcp = new McpRegistry()
+}
 await store.hydrate()
 
-const sandboxPersist = persistPath
-  ? persistPath.replace(/agent-sessions\.json$/, 'sandbox-bindings.json')
-  : undefined
-const sandboxManager = new SandboxManager({ persistPath: sandboxPersist })
+// ── Sandbox provider (P0 §4): factory-based selection ──
+const provider = createSandboxProvider()
+const sandboxPersist = dbPath
+  ? undefined
+  : (process.env.AGENT_SESSION_STORE_JSON?.trim() || (ocCfg ? path.join(__dirname, '../data/sandbox-bindings.json') : undefined))
+const sandboxManager = new SandboxManager({ persistPath: sandboxPersist, provider })
 await sandboxManager.hydrate()
 store.setSandboxManager(sandboxManager)
 
@@ -44,10 +74,9 @@ sseBridge?.start()
 
 const marketplace = marketplaceUrl ? new MarketplaceClient(marketplaceUrl) : null
 const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null, marketplace, ocCfg)
-const mcp = new McpRegistry()
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
-}, sandboxManager)
+}, sandboxManager, db ?? undefined)
 
 if (ocCfg) {
   const ocHost = new URL(ocCfg.baseUrl).hostname
@@ -65,13 +94,14 @@ serve({ fetch: app.fetch, port }, (info) => {
   const ocUrl = process.env.OPENCODE_BASE_URL?.trim()
   const ocDir = process.env.OPENCODE_DIRECTORY?.trim()
   console.log(`api listening on http://localhost:${info.port}`)
+  console.log(`sandbox provider: ${currentProviderType()}`)
+  console.log(`persistence: ${db ? `sqlite (${dbPath})` : 'json/memory'}`)
   console.log(`skills catalog: ${catalogRoot ?? '(none)'}`)
   console.log(`skills marketplace: ${marketplaceUrl || '(disabled)'}`)
   console.log(`cors origins: ${process.env.CORS_ALLOWED_ORIGINS?.trim() || '(default: localhost:5173)'}`)
   if (ocUrl && ocDir) {
     console.log(`opencode proxy: ${ocUrl} (directory: ${ocDir})`)
     console.log(`opencode SSE bridge: ${sseBridge ? 'active' : 'disabled'}`)
-    if (persistPath) console.log(`session metadata persist: ${persistPath}`)
   } else {
     console.log('opencode proxy: required (set OPENCODE_BASE_URL + OPENCODE_DIRECTORY)')
   }
