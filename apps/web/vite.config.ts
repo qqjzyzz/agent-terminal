@@ -1,11 +1,16 @@
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      'node-fetch': 'data:text/javascript,export default globalThis.fetch;export const Headers=globalThis.Headers;export const Request=globalThis.Request;export const Response=globalThis.Response;',
+      // data: URLs break esbuild dep pre-bundling (path gets joined with cwd)
+      'node-fetch': path.resolve(__dirname, 'src/shims/node-fetch.ts'),
     },
   },
   build: {
