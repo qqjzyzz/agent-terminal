@@ -2,14 +2,15 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { CopilotKit } from '@copilotkit/react-core'
 import '@copilotkit/react-ui/styles.css'
+import { apiHeaders, apiUrl } from './api-config.js'
 import { App } from './App.js'
 import './index.css'
 
-const COPILOTKIT_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '') + '/api/v1/copilotkit'
+const COPILOTKIT_URL = apiUrl('/api/v1/copilotkit')
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <CopilotKit runtimeUrl={COPILOTKIT_URL}>
+    <CopilotKit runtimeUrl={COPILOTKIT_URL} headers={apiHeaders()}>
       <App />
     </CopilotKit>
   </StrictMode>,
