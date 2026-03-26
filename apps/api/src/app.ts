@@ -634,7 +634,33 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   })
 
   app.all('/api/v1/copilotkit', async (c) => {
-    const response = await copilotHandler(c.req.raw)
+    const raw = c.req.raw
+    let request = raw
+
+    // CopilotKit's single-route protocol wraps the real payload inside
+    // { method, params, body }.  The AG-UI RunAgentInputSchema requires
+    // threadId and runId — inject defaults when the frontend omits them.
+    if (raw.method === 'POST') {
+      try {
+        const envelope = await raw.clone().json()
+        if (envelope?.method === 'agent/run' && typeof envelope.body === 'object' && envelope.body) {
+          let patched = false
+          if (!envelope.body.threadId) { envelope.body.threadId = crypto.randomUUID(); patched = true }
+          if (!envelope.body.runId)    { envelope.body.runId    = crypto.randomUUID(); patched = true }
+          if (patched) {
+            const headers = new Headers(raw.headers)
+            headers.delete('content-length')
+            request = new Request(raw.url, {
+              method: raw.method,
+              headers,
+              body: JSON.stringify(envelope),
+            })
+          }
+        }
+      } catch { /* not JSON or parse error — let handler deal with it */ }
+    }
+
+    const response = await copilotHandler(request)
     if (response instanceof Response) return response
     return c.text('OK')
   })
