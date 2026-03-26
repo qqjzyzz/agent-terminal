@@ -184,6 +184,11 @@ export async function opencodePostEmpty(cfg: OpencodeClientConfig, pathname: str
   if (!res.ok) throw new Error(`opencode POST ${pathname} ${res.status}: ${text.slice(0, 400)}`)
 }
 
+/** Rescan `.claude/skills` after Agent Terminal installs/uninstalls skills (OpenCode caches skill list). */
+export async function opencodeReloadSkills(cfg: OpencodeClientConfig): Promise<void> {
+  await opencodePostEmpty(cfg, '/skill/reload')
+}
+
 export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: string): Promise<{ id: string; title?: string; time?: { created: number } }> {
   const body = title ? JSON.stringify({ title }) : '{}'
   const res = await opencodeResilientFetch(cfg, '/session', {

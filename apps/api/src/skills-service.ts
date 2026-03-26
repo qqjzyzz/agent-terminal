@@ -3,6 +3,8 @@ import path from 'node:path'
 import type { InstalledSkill } from './skill-registry.js'
 import { SkillRegistry } from './skill-registry.js'
 import type { MarketplaceClient, MarketplaceSearchOutcome } from './marketplace-client.js'
+import type { OpencodeClientConfig } from './opencode-client.js'
+import { opencodeReloadSkills } from './opencode-client.js'
 
 export type CatalogSkill = { skill_ref: string; name: string; description: string }
 
@@ -21,6 +23,7 @@ export class SkillsService {
     private catalogRoot: string | null,
     private opencodeWorkspaceDir: string | null = null,
     private marketplace: MarketplaceClient | null = null,
+    private opencodeCfg: OpencodeClientConfig | null = null,
   ) {}
 
   /** Writes `AGENTS.md` at workspace root when OpenCode directory is configured (dev doc §4.3). */
@@ -29,6 +32,17 @@ export class SkillsService {
     const body = this.registry.agentsMdFor(sandboxId)
     const p = path.join(this.opencodeWorkspaceDir, 'AGENTS.md')
     await fs.writeFile(p, body, 'utf8')
+  }
+
+  /** Best-effort: OpenCode caches skills; refresh after disk writes under OPENCODE_DIRECTORY. */
+  private async notifyOpencodeSkillsReload(): Promise<void> {
+    if (!this.opencodeCfg || !this.opencodeWorkspaceDir) return
+    try {
+      await opencodeReloadSkills(this.opencodeCfg)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      console.warn(`[skills] opencode skill reload failed: ${msg}`)
+    }
   }
 
   /** List local catalog skills (from SKILLS_GIT_BASE). */
@@ -134,6 +148,7 @@ export class SkillsService {
       const skill = this.registry.list(sandboxId).find((s) => s.source_ref === ref)
       if (!skill) return { error: 'install copy failed' }
       await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
       return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
     }
 
@@ -176,6 +191,7 @@ export class SkillsService {
     const skill = this.registry.list(sandboxId).find((s) => s.source_ref === slug)
     if (!skill) return { error: 'marketplace install: sync failed after download' }
     await this.persistAgentsMd(sandboxId)
+    await this.notifyOpencodeSkillsReload()
     console.log(`[skills] installed from marketplace: ${owner}/${slug} → ${destRoot} (${result.files.join(', ')})`)
     return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
   }
@@ -190,6 +206,7 @@ export class SkillsService {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
       await this.syncInstalledFromWorkspace(sandboxId)
       await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
       return { ok: true, agents_md: this.registry.agentsMdFor(sandboxId) }
     }
     const ok = this.registry.remove(sandboxId, skillId)
@@ -200,6 +217,7 @@ export class SkillsService {
     if (this.opencodeWorkspaceDir) {
       await this.syncInstalledFromWorkspace(sandboxId)
       await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
       const count = this.registry.list(sandboxId).length
       return { count, agents_md: this.registry.agentsMdFor(sandboxId) }
     }

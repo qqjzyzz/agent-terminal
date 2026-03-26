@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   OpencodeCircuitOpenError,
   opencodeJson,
+  opencodeReloadSkills,
   opencodeResilientFetch,
   resetOpencodeResilienceState,
 } from './opencode-client.js'
@@ -81,5 +82,17 @@ describe('opencode-client resilience', () => {
     ac.abort()
     await expect(opencodeResilientFetch(cfg, '/z', { signal: ac.signal })).rejects.toThrow()
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('opencodeReloadSkills POSTs /skill/reload with directory header', async () => {
+    const fetchMock = vi.fn(async () => new Response('[]', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await opencodeReloadSkills(cfg)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toContain('/skill/reload')
+    expect(init.method).toBe('POST')
+    const h = new Headers(init.headers as HeadersInit)
+    expect(h.get('x-opencode-directory')).toBe('/workspace')
   })
 })

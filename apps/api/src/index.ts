@@ -43,7 +43,7 @@ const sseBridge = ocCfg ? new OpencodeSseBridge(ocCfg, hub) : null
 sseBridge?.start()
 
 const marketplace = marketplaceUrl ? new MarketplaceClient(marketplaceUrl) : null
-const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null, marketplace)
+const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null, marketplace, ocCfg)
 const mcp = new McpRegistry()
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
