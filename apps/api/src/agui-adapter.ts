@@ -51,7 +51,7 @@ export async function handleAgUiRequest(
   const { threadId, runId, messages } = input
   const cfg = readOpencodeConfig()
 
-  writer.write(sseEvent('RUN_STARTED', { thread_id: threadId, run_id: runId }))
+  writer.write(sseEvent('RUN_STARTED', { threadId, runId }))
 
   if (!cfg) {
     writer.write(sseEvent('RUN_ERROR', { message: 'OpenCode not configured' }))
@@ -91,30 +91,36 @@ export async function handleAgUiRequest(
     // Collect deltas from the hub while the blocking call runs.
     const deltas: string[] = []
     let messageStartSent = false
+    // AG-UI requires TOOL_CALL_END to use the same toolCallId as TOOL_CALL_START.
+    const openToolCallIds: string[] = []
     const unsub = hub.subscribe(threadId, (payload) => {
       if (payload.event === 'message.delta') {
         const data = payload.data as Record<string, unknown>
         const delta = data.delta as string
         if (delta) {
           if (!messageStartSent) {
-            writer.write(sseEvent('TEXT_MESSAGE_START', { message_id: messageId, role: 'assistant' }))
+            writer.write(sseEvent('TEXT_MESSAGE_START', { messageId, role: 'assistant' }))
             messageStartSent = true
           }
-          writer.write(sseEvent('TEXT_MESSAGE_CONTENT', { message_id: messageId, delta }))
+          writer.write(sseEvent('TEXT_MESSAGE_CONTENT', { messageId, delta }))
           deltas.push(delta)
         }
       } else if (payload.event === 'tool.start') {
         const data = payload.data as Record<string, unknown>
+        const toolCallId = randomUUID()
+        openToolCallIds.push(toolCallId)
         writer.write(sseEvent('TOOL_CALL_START', {
-          tool_call_id: randomUUID(),
-          tool_call_name: data.tool_name ?? 'unknown',
-          parent_message_id: messageId,
+          toolCallId,
+          toolCallName: data.tool_name ?? 'unknown',
+          parentMessageId: messageId,
         }))
       } else if (payload.event === 'tool.end') {
         const data = payload.data as Record<string, unknown>
+        const toolCallId = openToolCallIds.pop()
+        if (!toolCallId) return
         writer.write(sseEvent('TOOL_CALL_END', {
-          tool_call_id: randomUUID(),
-          tool_call_name: data.tool_name ?? 'unknown',
+          toolCallId,
+          toolCallName: data.tool_name ?? 'unknown',
         }))
       }
     })
@@ -130,12 +136,12 @@ export async function handleAgUiRequest(
 
     // If the SSE bridge didn't stream any deltas, emit the full reply.
     if (!messageStartSent && reply) {
-      writer.write(sseEvent('TEXT_MESSAGE_START', { message_id: messageId, role: 'assistant' }))
-      writer.write(sseEvent('TEXT_MESSAGE_CONTENT', { message_id: messageId, delta: reply }))
+      writer.write(sseEvent('TEXT_MESSAGE_START', { messageId, role: 'assistant' }))
+      writer.write(sseEvent('TEXT_MESSAGE_CONTENT', { messageId, delta: reply }))
     }
 
-    writer.write(sseEvent('TEXT_MESSAGE_END', { message_id: messageId }))
-    writer.write(sseEvent('RUN_FINISHED', { thread_id: threadId, run_id: runId }))
+    writer.write(sseEvent('TEXT_MESSAGE_END', { messageId }))
+    writer.write(sseEvent('RUN_FINISHED', { threadId, runId }))
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     writer.write(sseEvent('RUN_ERROR', { message: msg }))

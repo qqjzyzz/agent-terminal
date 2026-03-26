@@ -45,6 +45,8 @@ describe('agui-adapter', () => {
 
     const events = parseEvents(writer.chunks)
     expect(events[0]?.type).toBe('RUN_STARTED')
+    expect(events[0]?.threadId).toBe('t1')
+    expect(events[0]?.runId).toBe('r1')
     expect(events[1]?.type).toBe('RUN_ERROR')
     expect(events[1]?.message).toMatch(/not configured/i)
     expect(writer.closed).toBe(true)
@@ -120,8 +122,91 @@ describe('agui-adapter', () => {
     expect(types[types.length - 1]).toBe('RUN_FINISHED')
     expect(writer.closed).toBe(true)
 
+    const started = events.find((e) => e.type === 'RUN_STARTED')
+    expect(started?.threadId).toBe('t3')
+    expect(started?.runId).toBe('r3')
+
+    const msgStart = events.find((e) => e.type === 'TEXT_MESSAGE_START')
+    expect(typeof msgStart?.messageId).toBe('string')
+
     const content = events.find((e) => e.type === 'TEXT_MESSAGE_CONTENT')
     expect(content?.delta).toContain('AI reply from OpenCode')
+    expect(content?.messageId).toBe(msgStart?.messageId)
+
+    const msgEnd = events.find((e) => e.type === 'TEXT_MESSAGE_END')
+    expect(msgEnd?.messageId).toBe(msgStart?.messageId)
+
+    const finished = events.find((e) => e.type === 'RUN_FINISHED')
+    expect(finished?.threadId).toBe('t3')
+    expect(finished?.runId).toBe('r3')
+  })
+
+  it('TOOL_CALL_END reuses the same toolCallId as TOOL_CALL_START', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/message')) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(
+              new Response(JSON.stringify({ parts: [{ type: 'text', text: 'done' }] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+            )
+          }, 30)
+        })
+      }
+      return new Response('{}', { status: 200 })
+    }))
+
+    const store = new SessionStore()
+    // Existing session skips await opencodeCreateSession so hub.subscribe is active before publishes.
+    await store.createOcSession('user1', 'CK', 't-tool')
+    const hub = new SessionSseHub()
+    const writer = mockWriter()
+
+    const p = handleAgUiRequest(
+      {
+        threadId: 't-tool',
+        runId: 'r-tool',
+        messages: [{ id: 'm1', role: 'user', content: 'x' }],
+      },
+      writer,
+      store,
+      hub,
+      null,
+      'user1',
+    )
+
+    // Flush microtasks so handleAgUiRequest passes sandboxForUser and registers hub.subscribe
+    // before publish (hub ignores publishes when no subscriber exists yet).
+    await Promise.resolve()
+    await Promise.resolve()
+
+    hub.publish('t-tool', {
+      event: 'tool.start',
+      data: { tool_name: 'read_skill', session_id: 't-tool' },
+    })
+    hub.publish('t-tool', {
+      event: 'tool.end',
+      data: { tool_name: 'read_skill', session_id: 't-tool' },
+    })
+
+    await p
+
+    const events = parseEvents(writer.chunks)
+    const start = events.find((e) => e.type === 'TOOL_CALL_START') as
+      | { type: string; toolCallId?: string }
+      | undefined
+    const end = events.find((e) => e.type === 'TOOL_CALL_END') as
+      | { type: string; toolCallId?: string }
+      | undefined
+
+    expect(start?.toolCallId).toBeDefined()
+    expect(end?.toolCallId).toBe(start?.toolCallId)
   })
 
   it('emits RUN_ERROR on OpenCode failure', async () => {
