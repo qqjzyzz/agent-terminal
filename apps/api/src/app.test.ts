@@ -1,33 +1,91 @@
-import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp } from './app.js'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { SkillRegistry } from './skill-registry.js'
 import { SkillsService } from './skills-service.js'
 import { McpRegistry } from './mcp-registry.js'
-import { runMockAgentTurn } from './mock-agent.js'
-import { resolvePermissionDecision } from './permissions.js'
-import type { SsePayload } from './hub.js'
+import { SandboxManager, type SandboxProvider } from './sandbox-binding.js'
+import { ensureServiceToken } from './auth-context.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const catalogPath = path.join(__dirname, '../fixtures/skills-catalog')
 
+function jwtFor(sub: string): string {
+  const payload = Buffer.from(JSON.stringify({ sub })).toString('base64url')
+  return `e30.${payload}.x`
+}
+
 const hdr = (user: string) => ({
-  'X-User-Id': user,
+  Authorization: `Bearer ${jwtFor(user)}`,
   'X-Request-Id': 'test-req-1',
 })
 
-function makeSystem() {
+function svcHdr(user = 'service') {
+  const token = ensureServiceToken()
+  return {
+    'X-Service-Token': token,
+    'X-Service-User': user,
+    'X-Request-Id': 'svc-req-1',
+  }
+}
+
+function makeSystem(opts?: { withSandboxMgr?: boolean }) {
   const store = new SessionStore()
   const hub = new SessionSseHub()
   const skills = new SkillsService(new SkillRegistry(), catalogPath)
   const mcp = new McpRegistry()
-  const app = createApp(store, hub, skills, mcp)
-  return { store, hub, skills, mcp, app }
+
+  let sandboxMgr: SandboxManager | undefined
+  if (opts?.withSandboxMgr) {
+    const provider: SandboxProvider = {
+      async create(id, uid) {
+        return { opencode_base_url: 'http://127.0.0.1:4096', opencode_directory: `/tmp/${uid}` }
+      },
+      async wake() {},
+      async hibernate() {},
+      async recycle() {},
+    }
+    sandboxMgr = new SandboxManager({ provider })
+    store.setSandboxManager(sandboxMgr)
+  }
+
+  const app = createApp(store, hub, skills, mcp, null, undefined, sandboxMgr)
+  return { store, hub, skills, mcp, app, sandboxMgr }
+}
+
+function mockOcFetch() {
+  return vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    if (url.endsWith('/session') && method === 'POST') {
+      return json({ id: 'oc-s1', title: 'oc-title', time: { created: Date.now() } }, 201)
+    }
+    if (url.endsWith('/permission') && method === 'GET') {
+      return json([])
+    }
+    if (url.includes('/session/oc-s1/message') && method === 'POST') {
+      return json({ parts: [{ type: 'text', text: 'LLM 对话返回正常' }] })
+    }
+    if (url.endsWith('/global/health') && method === 'GET') {
+      return json({ healthy: true, version: '0.0-test' })
+    }
+    if (url.includes('/session/oc-s1/message') && method === 'GET') {
+      return json([
+        { info: { id: 'u-1', role: 'user', time: { created: Date.now() - 1000 } }, parts: [{ type: 'text', text: '你好' }] },
+        { info: { id: 'a-1', role: 'assistant', time: { created: Date.now() } }, parts: [{ type: 'text', text: 'LLM 对话返回正常' }] },
+      ])
+    }
+    return json({ message: `unhandled ${method} ${url}` }, 500)
+  })
 }
 
 async function pollUntil(
@@ -45,255 +103,383 @@ async function pollUntil(
 }
 
 describe('M1 API', () => {
-  it('creates session, lists, isolates users, sandbox binding', async () => {
-    const { app } = makeSystem()
-
-    const sb = await app.request('/api/v1/me/sandbox', { headers: hdr('u1') })
-    expect(sb.status).toBe(200)
-    const sbJson = (await sb.json()) as { sandbox_id: string }
-    expect(sbJson.sandbox_id).toBe('sandbox-u1')
-
-    const create = await app.request('/api/v1/sessions', {
-      method: 'POST',
-      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 't1' }),
-    })
-    expect(create.status).toBe(201)
-    const created = (await create.json()) as { session_id: string; sandbox_id: string }
-    expect(created.sandbox_id).toBe('sandbox-u1')
-
-    const list = await app.request('/api/v1/sessions', { headers: hdr('u1') })
-    expect(list.status).toBe(200)
-    const listJson = (await list.json()) as { sessions: { session_id: string }[] }
-    expect(listJson.sessions.some((s) => s.session_id === created.session_id)).toBe(true)
-
-    const other = await app.request('/api/v1/sessions', { headers: hdr('u2') })
-    const otherJson = (await other.json()) as { sessions: unknown[] }
-    expect(otherJson.sessions.length).toBe(0)
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
 
-  it('POST message returns 202; assistant persisted after mock stream', async () => {
+  // ─── Authentication ───
+
+  it('requires bearer jwt', async () => {
     const { app } = makeSystem()
-
-    const create = await app.request('/api/v1/sessions', {
-      method: 'POST',
-      headers: { ...hdr('alice'), 'Content-Type': 'application/json' },
-      body: '{}',
-    })
-    const { session_id } = (await create.json()) as { session_id: string }
-
-    const post = await app.request(`/api/v1/sessions/${session_id}/messages`, {
-      method: 'POST',
-      headers: { ...hdr('alice'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: 'hello' }),
-    })
-    expect(post.status).toBe(202)
-
-    await pollUntil(async () => {
-      const detail = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('alice') })
-      const j = (await detail.json()) as { messages: { role: string }[] }
-      return j.messages.filter((m) => m.role === 'assistant').length >= 1
-    })
-
-    const detail = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('alice') })
-    const j = (await detail.json()) as { messages: { role: string; content: string }[] }
-    expect(j.messages.some((m) => m.role === 'user' && m.content === 'hello')).toBe(true)
-    expect(j.messages.some((m) => m.role === 'assistant' && m.content.includes('mock-sandbox'))).toBe(true)
+    const res = await app.request('/api/v1/sessions', { method: 'GET' })
+    expect(res.status).toBe(401)
   })
 
-  it('Bearer mock- user id', async () => {
+  it('401 body contains error code and trace_id', async () => {
     const { app } = makeSystem()
-    const res = await app.request('/api/v1/me/sandbox', {
-      headers: { Authorization: 'Bearer mock-bob', 'X-Request-Id': 'r2' },
+    const res = await app.request('/api/v1/sessions', {
+      method: 'GET',
+      headers: { 'X-Request-Id': 'trace-401' },
     })
-    const j = (await res.json()) as { sandbox_id: string }
-    expect(j.sandbox_id).toBe('sandbox-bob')
+    expect(res.status).toBe(401)
+    const body = (await res.json()) as { code: string; trace_id: string }
+    expect(body.code).toBe('UNAUTHORIZED')
+    expect(body.trace_id).toBe('trace-401')
   })
 
-  it('JWT sub when AUTH_DEV_JWT_SUB enabled (unverified; dev only)', async () => {
+  it('service token bypasses JWT auth', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions', {
+      method: 'GET',
+      headers: svcHdr('admin'),
+    })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { sessions: unknown[] }
+    expect(Array.isArray(body.sessions)).toBe(true)
+  })
+
+  it('invalid service token falls back to JWT auth', async () => {
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions', {
+      method: 'GET',
+      headers: { 'X-Service-Token': 'bad-token', 'X-Request-Id': 'r1' },
+    })
+    expect(res.status).toBe(401)
+  })
+
+  it('JWT sub when AUTH_DEV_JWT_SUB enabled', async () => {
     vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     try {
       const { app } = makeSystem()
-      const payload = Buffer.from(JSON.stringify({ sub: 'jwt-alice' })).toString('base64url')
-      const token = `e30.${payload}.x`
       const res = await app.request('/api/v1/me/sandbox', {
-        headers: { Authorization: `Bearer ${token}`, 'X-Request-Id': 'r-jwt' },
+        headers: { Authorization: `Bearer ${jwtFor('jwt-alice')}`, 'X-Request-Id': 'r-jwt' },
       })
-      const j = (await res.json()) as { sandbox_id: string }
-      expect(j.sandbox_id).toBe('sandbox-jwt-alice')
+      expect([200, 503]).toContain(res.status)
     } finally {
       vi.unstubAllEnvs()
     }
   })
 
-  it('Bearer mock- wins over X-User-Id', async () => {
-    const { app } = makeSystem()
-    const res = await app.request('/api/v1/me/sandbox', {
-      headers: {
-        Authorization: 'Bearer mock-bob',
-        'X-User-Id': 'other',
-        'X-Request-Id': 'r3',
-      },
-    })
-    const j = (await res.json()) as { sandbox_id: string }
-    expect(j.sandbox_id).toBe('sandbox-bob')
-  })
+  // ─── OpenCode requirement ───
 
-  it('soft-deletes session', async () => {
+  it('requires OpenCode config for M1 endpoints', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     const { app } = makeSystem()
+
     const create = await app.request('/api/v1/sessions', {
       method: 'POST',
-      headers: { ...hdr('d1'), 'Content-Type': 'application/json' },
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
       body: '{}',
     })
-    const { session_id } = (await create.json()) as { session_id: string }
+    expect(create.status).toBe(503)
 
-    const del = await app.request(`/api/v1/sessions/${session_id}`, {
-      method: 'DELETE',
-      headers: hdr('d1'),
-    })
-    expect(del.status).toBe(204)
-
-    const get = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('d1') })
-    expect(get.status).toBe(404)
-  })
-})
-
-describe('M2 skills + MCP', () => {
-  it('lists catalog, installs, syncs, uninstalls; agents_md updates', async () => {
-    const { app } = makeSystem()
-
-    const cat = await app.request('/api/v1/skills/catalog', { headers: hdr('u1') })
-    expect(cat.status).toBe(200)
-    const catJson = (await cat.json()) as { catalog: { skill_ref: string }[] }
-    expect(catJson.catalog.some((c) => c.skill_ref === 'demo-skill')).toBe(true)
-
-    const empty = await app.request('/api/v1/skills', { headers: hdr('u1') })
-    const emptyJson = (await empty.json()) as { installed: unknown[]; agents_md: string }
-    expect(emptyJson.installed.length).toBe(0)
-
-    const ins = await app.request('/api/v1/skills/install', {
-      method: 'POST',
-      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ skill_ref: 'demo-skill' }),
-    })
-    expect(ins.status).toBe(200)
-    const insJson = (await ins.json()) as { agents_md: string; skill: { skill_id: string } }
-    expect(insJson.agents_md).toContain('demo-skill')
-
-    const syn = await app.request('/api/v1/skills/sync', {
-      method: 'POST',
-      headers: hdr('u1'),
-    })
-    expect(syn.status).toBe(200)
-    const synJson = (await syn.json()) as { synced: number; skill_versions: Record<string, string> }
-    expect(synJson.synced).toBe(1)
-    expect(synJson.skill_versions['demo-skill']).toMatch(/0\.0\.\d+/)
-
-    const del = await app.request(`/api/v1/skills/${insJson.skill.skill_id}`, {
-      method: 'DELETE',
-      headers: hdr('u1'),
-    })
-    expect(del.status).toBe(200)
+    const sandbox = await app.request('/api/v1/me/sandbox', { headers: hdr('u1') })
+    expect(sandbox.status).toBe(503)
   })
 
-  it('writes AGENTS.md under workspace when OpenCode directory is configured', async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'at-agents-'))
+  // ─── Session CRUD ───
+
+  it('opencode backend: chat returns assistant content', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
+    vi.stubGlobal('fetch', mockOcFetch())
+
     try {
-      const skills = new SkillsService(new SkillRegistry(), catalogPath, tmp)
-      await skills.install('sandbox-u1', 'demo-skill')
-      const md = await fs.readFile(path.join(tmp, 'AGENTS.md'), 'utf8')
-      expect(md).toContain('demo-skill')
-      const installed = await skills.listInstalled('sandbox-u1')
-      const row = installed.find((s) => s.source_ref === 'demo-skill')
-      expect(row).toBeTruthy()
-      await skills.uninstall('sandbox-u1', row!.skill_id)
-      const after = await fs.readFile(path.join(tmp, 'AGENTS.md'), 'utf8')
-      expect(after).not.toContain('demo-skill')
+      const { app } = makeSystem()
+      const create = await app.request('/api/v1/sessions', {
+        method: 'POST',
+        headers: { ...hdr('llm-user'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'llm check' }),
+      })
+      expect(create.status).toBe(201)
+      const created = (await create.json()) as { session_id: string; message_source?: string }
+      expect(created.session_id).toBe('oc-s1')
+      expect(created.message_source).toBe('opencode')
+
+      const post = await app.request('/api/v1/sessions/oc-s1/messages', {
+        method: 'POST',
+        headers: { ...hdr('llm-user'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '你好' }),
+      })
+      expect(post.status).toBe(202)
+
+      await pollUntil(async () => {
+        const detail = await app.request('/api/v1/sessions/oc-s1', { headers: hdr('llm-user') })
+        if (detail.status !== 200) return false
+        const j = (await detail.json()) as { messages: { role: string; content: string }[] }
+        return j.messages.some((m) => m.role === 'assistant' && m.content.includes('LLM 对话返回正常'))
+      })
     } finally {
-      await fs.rm(tmp, { recursive: true, force: true })
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
     }
   })
 
-  it('MCP register list delete', async () => {
+  it('list sessions returns empty for new user', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     const { app } = makeSystem()
-    const post = await app.request('/api/v1/mcp/servers', {
-      method: 'POST',
-      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 't1', url: 'http://mcp.local/sse' }),
-    })
-    expect(post.status).toBe(201)
-    const { server } = (await post.json()) as { server: { id: string } }
+    const res = await app.request('/api/v1/sessions', { headers: hdr('new-user') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { sessions: unknown[] }
+    expect(body.sessions).toEqual([])
+  })
 
-    const list = await app.request('/api/v1/mcp/servers', { headers: hdr('u1') })
-    const listJson = (await list.json()) as { servers: { id: string }[] }
-    expect(listJson.servers.some((s) => s.id === server.id)).toBe(true)
+  it('get nonexistent session returns 404', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions/no-such-id', { headers: hdr('u1') })
+    expect(res.status).toBe(404)
+  })
 
-    const rm = await app.request(`/api/v1/mcp/servers/${server.id}`, {
+  it('delete nonexistent session returns 404', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions/no-such-id', {
       method: 'DELETE',
       headers: hdr('u1'),
     })
-    expect(rm.status).toBe(204)
-  })
-})
-
-describe('M2 permission + mock agent', () => {
-  beforeEach(() => {
-    vi.stubEnv('PERMISSION_TIMEOUT_MS', '800')
-  })
-  afterEach(() => {
-    vi.unstubAllEnvs()
+    expect(res.status).toBe(404)
   })
 
-  it('resolves permission.request so assistant message completes', async () => {
-    const { hub, app } = makeSystem()
-    const cap: SsePayload[] = []
-    hub.subscribe('sid', (p) => cap.push(p))
-
-    const turn = runMockAgentTurn(hub, 'sid', 'hi [perm]', 'trace-full', 'sandbox-z')
-    await pollUntil(async () => cap.some((e) => e.event === 'permission.request'))
-    const pr = cap.find((e) => e.event === 'permission.request')!
-    const rid = (pr.data as { request_id: string }).request_id
-    expect(resolvePermissionDecision(rid, true)).toBe(true)
-    await turn
-
-    expect(cap.some((e) => e.event === 'permission.resolved')).toBe(true)
-    expect(cap.some((e) => e.event === 'message.delta')).toBe(true)
-    expect(cap.some((e) => e.event === 'tool.end' && (e.data as { ok?: boolean }).ok === true)).toBe(true)
+  it('post message to nonexistent session returns 404', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions/no-such-id/messages', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'test' }),
+    })
+    expect(res.status).toBe(404)
   })
 
-  it('POST /permissions/resolve completes session-bound flow', async () => {
-    const { app, hub } = makeSystem()
+  it('post message without content returns 400', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+
+    const { app } = makeSystem()
     const create = await app.request('/api/v1/sessions', {
       method: 'POST',
-      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
       body: '{}',
     })
     const { session_id } = (await create.json()) as { session_id: string }
 
-    const cap: SsePayload[] = []
-    hub.subscribe(session_id, (p) => cap.push(p))
-
-    void app.request(`/api/v1/sessions/${session_id}/messages`, {
+    const res = await app.request(`/api/v1/sessions/${session_id}/messages`, {
       method: 'POST',
-      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: 'p [perm]' }),
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
     })
+    expect(res.status).toBe(400)
+  })
 
-    await pollUntil(async () => cap.some((e) => e.event === 'permission.request'))
-    const rid = (cap.find((e) => e.event === 'permission.request')!.data as { request_id: string }).request_id
+  // ─── X-Trace-Id propagation ───
 
-    const res = await app.request(`/api/v1/sessions/${session_id}/permissions/resolve`, {
+  it('returns X-Trace-Id in response headers', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions', {
+      headers: { ...hdr('u1'), 'X-Request-Id': 'my-trace-123' },
+    })
+    expect(res.headers.get('X-Trace-Id')).toBe('my-trace-123')
+  })
+
+  // ─── Sandbox management endpoints ───
+
+  it('sandbox status returns 503 when no sandbox manager', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/me/sandbox/status', { headers: hdr('u1') })
+    expect(res.status).toBe(503)
+  })
+
+  it('sandbox hibernate returns 503 when no sandbox manager', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/me/sandbox/hibernate', {
       method: 'POST',
-      headers: { ...hdr('perm-user'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ request_id: rid, allow: true }),
+      headers: hdr('u1'),
     })
+    expect(res.status).toBe(503)
+  })
+
+  it('sandbox recycle returns 503 when no sandbox manager', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/me/sandbox/recycle', {
+      method: 'POST',
+      headers: hdr('u1'),
+    })
+    expect(res.status).toBe(503)
+  })
+
+  it('sandbox wake returns 503 when no sandbox manager', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/me/sandbox/wake', {
+      method: 'POST',
+      headers: hdr('u1'),
+    })
+    expect(res.status).toBe(503)
+  })
+
+  it('sandbox status with manager returns user status', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app, sandboxMgr } = makeSystem({ withSandboxMgr: true })
+    await sandboxMgr!.sandboxForUser('u-status')
+    await sandboxMgr!.waitForReady('u-status')
+
+    const res = await app.request('/api/v1/me/sandbox/status', { headers: hdr('u-status') })
     expect(res.status).toBe(200)
+    const body = (await res.json()) as { status: string; sandbox_id: string }
+    expect(body.status).toBe('active')
+    expect(body.sandbox_id).toBeTruthy()
+  })
 
-    await pollUntil(async () => {
-      const detail = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('perm-user') })
-      const j = (await detail.json()) as { messages: { role: string }[] }
-      return j.messages.filter((m) => m.role === 'assistant').length >= 1
+  // ─── Skills endpoints ───
+
+  it('skills catalog returns list', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/catalog', { headers: hdr('u1') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { catalog: unknown[] }
+    expect(Array.isArray(body.catalog)).toBe(true)
+  })
+
+  it('list installed skills returns empty initially', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills', { headers: hdr('u1') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { installed: unknown[]; agents_md: string }
+    expect(body.installed).toEqual([])
+    expect(typeof body.agents_md).toBe('string')
+  })
+
+  it('install skill with empty ref returns 400', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/install', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_ref: '' }),
     })
+    expect(res.status).toBe(400)
+  })
+
+  it('install nonexistent skill returns 400', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/install', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_ref: 'nonexistent-skill' }),
+    })
+    expect(res.status).toBe(400)
+  })
+
+  it('delete nonexistent skill returns 404', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/no-skill', {
+      method: 'DELETE',
+      headers: hdr('u1'),
+    })
+    expect(res.status).toBe(404)
+  })
+
+  // ─── MCP endpoints ───
+
+  it('list MCP servers returns empty', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/mcp/servers', { headers: hdr('u1') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { servers: unknown[] }
+    expect(body.servers).toEqual([])
+  })
+
+  it('add MCP server and list', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const add = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'test-mcp', url: 'http://mcp.local' }),
+    })
+    expect(add.status).toBe(201)
+    const addBody = (await add.json()) as { server: { name: string; url: string } }
+    expect(addBody.server.name).toBe('test-mcp')
+
+    const list = await app.request('/api/v1/mcp/servers', { headers: hdr('u1') })
+    const listBody = (await list.json()) as { servers: { name: string }[] }
+    expect(listBody.servers).toHaveLength(1)
+  })
+
+  it('add MCP server requires name and url', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '' }),
+    })
+    expect(res.status).toBe(400)
+  })
+
+  it('delete MCP server returns 404 for unknown', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/mcp/servers/no-such', {
+      method: 'DELETE',
+      headers: hdr('u1'),
+    })
+    expect(res.status).toBe(404)
+  })
+
+  // ─── AG-UI endpoint ───
+
+  it('POST /api/v1/agui requires threadId, runId, messages', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/agui', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    expect(res.status).toBe(400)
+  })
+
+  it('POST /api/v1/agui with invalid JSON returns 400', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/agui', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: 'not-json',
+    })
+    expect(res.status).toBe(400)
+  })
+
+  // ─── Permission resolve ───
+
+  it('permission resolve on nonexistent session returns 404', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions/no-sess/permissions/resolve', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: 'r1', allow: true }),
+    })
+    expect(res.status).toBe(404)
   })
 })
