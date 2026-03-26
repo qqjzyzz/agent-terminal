@@ -4,7 +4,8 @@
   "scripts": {
     "dev": "node --import tsx src/index.ts",
     "start": "node --import tsx src/index.ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:e2e": "REAL_LLM_E2E=1 vitest run src/app.real-llm.test.ts"
   },
   "dependencies": {
     "@ag-ui/client": "^0.0.47",

@@ -175,20 +175,25 @@ app.all('/opencode/*', async (c) => {
   }
 })
 
-// ── Start ──
-
-const port = Number(env('PROXY_PORT', '8080'))
-
-if (typeof Bun !== 'undefined') {
-  const server = Bun.serve({ fetch: app.fetch, port })
-  console.log(`[bun-proxy] listening on http://localhost:${server.port}`)
-  console.log(`[bun-proxy] upstream: ${OPENCODE_BASE_URL()}`)
-  console.log(`[bun-proxy] workspace: ${OPENCODE_DIRECTORY()}`)
-} else {
-  const { serve } = await import('@hono/node-server')
-  serve({ fetch: app.fetch, port }, (info) => {
-    console.log(`[proxy] listening on http://localhost:${info.port} (node fallback)`)
-  })
-}
-
 export { app }
+
+// ── Start (only when executed directly, not when imported for testing) ──
+
+const isMainModule =
+  typeof Bun !== 'undefined' ||
+  (typeof process !== 'undefined' && process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/')))
+
+if (isMainModule) {
+  const port = Number(env('PROXY_PORT', '8080'))
+  if (typeof Bun !== 'undefined') {
+    const server = Bun.serve({ fetch: app.fetch, port })
+    console.log(`[bun-proxy] listening on http://localhost:${server.port}`)
+    console.log(`[bun-proxy] upstream: ${OPENCODE_BASE_URL()}`)
+    console.log(`[bun-proxy] workspace: ${OPENCODE_DIRECTORY()}`)
+  } else {
+    const { serve } = await import('@hono/node-server')
+    serve({ fetch: app.fetch, port }, (info) => {
+      console.log(`[proxy] listening on http://localhost:${info.port} (node fallback)`)
+    })
+  }
+}

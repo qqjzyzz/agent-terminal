@@ -6,10 +6,14 @@
   ],
   "scripts": {
     "dev": "concurrently -n api,web -c blue,green \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:all": "node ./scripts/dev-all-auto-clean.mjs",
+    "dev:test": "node ./scripts/dev-test-auto-clean.mjs",
     "start": "npm run dev",
     "dev:api": "npm run dev -w api",
     "dev:web": "npm run dev -w web",
-    "test": "npm run test -w api"
+    "test": "npm run test -w api",
+    "test:e2e": "npm run test:e2e -w api",
+    "test:all": "npm run test -w api && npm run test -w web && npm run test -w proxy"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"
