@@ -11,6 +11,7 @@ import { McpRegistry } from './mcp-registry.js'
 import { readOpencodeConfig } from './opencode-client.js'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SandboxManager } from './sandbox-binding.js'
+import { ensureServiceToken } from './auth-context.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 loadEnv({ path: path.join(__dirname, '../.env') })
@@ -18,6 +19,8 @@ const catalogRoot = process.env.SKILLS_GIT_BASE?.trim()
 if (!catalogRoot) {
   throw new Error('SKILLS_GIT_BASE is required for M1 controlled skill source')
 }
+
+ensureServiceToken()
 
 const ocCfg = readOpencodeConfig()
 const defaultPersist = ocCfg ? path.join(__dirname, '../data/agent-sessions.json') : undefined
@@ -41,7 +44,18 @@ const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.direct
 const mcp = new McpRegistry()
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
-})
+}, sandboxManager)
+
+if (ocCfg) {
+  const ocHost = new URL(ocCfg.baseUrl).hostname
+  const publicPatterns = /^(?!127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|localhost$)/
+  if (publicPatterns.test(ocHost)) {
+    console.warn(
+      `[security] OPENCODE_BASE_URL (${ocCfg.baseUrl}) resolves to a potentially public address. ` +
+        'Ensure network policy restricts browser-direct access to OpenCode; only this API should reach it.',
+    )
+  }
+}
 
 const port = Number(process.env.PORT) || 3000
 serve({ fetch: app.fetch, port }, (info) => {
@@ -49,6 +63,7 @@ serve({ fetch: app.fetch, port }, (info) => {
   const ocDir = process.env.OPENCODE_DIRECTORY?.trim()
   console.log(`api listening on http://localhost:${info.port}`)
   console.log(`skills catalog: ${catalogRoot}`)
+  console.log(`cors origins: ${process.env.CORS_ALLOWED_ORIGINS?.trim() || '(default: localhost:5173)'}`)
   if (ocUrl && ocDir) {
     console.log(`opencode proxy: ${ocUrl} (directory: ${ocDir})`)
     console.log(`opencode SSE bridge: ${sseBridge ? 'active' : 'disabled'}`)

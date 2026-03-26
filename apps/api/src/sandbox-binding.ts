@@ -39,12 +39,16 @@ type PersistFile = {
 
 const VERSION = 1
 
+const DEFAULT_READY_TIMEOUT_MS = 15_000
+const READY_POLL_MS = 100
+
 export class SandboxManager {
   private bindings = new Map<string, UserSandboxBinding>()
   private persistPath: string | null
 
-  /** Provider for creating real sandbox instances. */
   private provider: SandboxProvider
+  /** Tracked in-flight provisioning promises for deduplication & waitForReady. */
+  private inflightCreate = new Map<string, Promise<void>>()
 
   constructor(opts: { persistPath?: string; provider?: SandboxProvider }) {
     this.persistPath = opts.persistPath ?? null
@@ -86,8 +90,7 @@ export class SandboxManager {
 
   /**
    * Resolve sandbox_id for user. Creates or wakes a sandbox as needed.
-   *
-   * Returns the binding (may be in 'creating' or 'queued' state initially).
+   * Returns the binding (may be in 'creating' state initially).
    */
   async sandboxForUser(userId: string): Promise<UserSandboxBinding> {
     const existing = this.bindings.get(userId)
@@ -101,17 +104,44 @@ export class SandboxManager {
       if (existing.status === 'hibernated') {
         return this.wakeUpSandbox(existing)
       }
-      // creating / queued / hibernating — return current state
       if (existing.status === 'creating' || existing.status === 'queued') {
         return existing
       }
       if (existing.status === 'error' || existing.status === 'recycled') {
-        // Re-create after failure or recycling
         return this.createSandbox(userId)
       }
     }
 
     return this.createSandbox(userId)
+  }
+
+  /**
+   * Wait until the user's sandbox reaches 'active' (or 'error') state.
+   * Useful for request handlers that need the sandbox ready before proceeding.
+   */
+  async waitForReady(userId: string, timeoutMs = DEFAULT_READY_TIMEOUT_MS): Promise<UserSandboxBinding> {
+    const binding = await this.sandboxForUser(userId)
+    if (binding.status === 'active' || binding.status === 'error') return binding
+
+    const inflight = this.inflightCreate.get(userId)
+    if (inflight) {
+      await Promise.race([
+        inflight,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('sandbox provisioning timeout')), timeoutMs),
+        ),
+      ])
+      const result = this.bindings.get(userId)
+      if (result) return result
+    }
+
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const b = this.bindings.get(userId)
+      if (b && (b.status === 'active' || b.status === 'error')) return b
+      await new Promise((r) => setTimeout(r, READY_POLL_MS))
+    }
+    throw new Error('sandbox provisioning timeout')
   }
 
   private async createSandbox(userId: string): Promise<UserSandboxBinding> {
@@ -128,8 +158,7 @@ export class SandboxManager {
     this.bindings.set(userId, binding)
     void this.persist()
 
-    // Async provisioning — provider creates the actual sandbox
-    void (async () => {
+    const provision = (async () => {
       try {
         const result = await this.provider.create(binding.sandbox_id, userId)
         binding.status = 'active'
@@ -140,8 +169,10 @@ export class SandboxManager {
         binding.status = 'error'
         binding.error_message = e instanceof Error ? e.message : String(e)
       }
+      this.inflightCreate.delete(userId)
       void this.persist()
     })()
+    this.inflightCreate.set(userId, provision)
 
     return binding
   }
@@ -150,7 +181,7 @@ export class SandboxManager {
     binding.status = 'creating'
     void this.persist()
 
-    void (async () => {
+    const provision = (async () => {
       try {
         await this.provider.wake(binding.sandbox_id)
         binding.status = 'active'
@@ -159,8 +190,10 @@ export class SandboxManager {
         binding.status = 'error'
         binding.error_message = e instanceof Error ? e.message : String(e)
       }
+      this.inflightCreate.delete(binding.user_id)
       void this.persist()
     })()
+    this.inflightCreate.set(binding.user_id, provision)
 
     return binding
   }
@@ -209,6 +242,11 @@ export class SandboxManager {
     if (!b) return { sandbox_id: null, status: 'none' }
     return { sandbox_id: b.sandbox_id, status: b.status }
   }
+
+  /** List all active bindings (admin use). */
+  listBindings(): UserSandboxBinding[] {
+    return [...this.bindings.values()]
+  }
 }
 
 /** Interface for sandbox infrastructure providers. */
@@ -220,16 +258,61 @@ export interface SandboxProvider {
 }
 
 /**
- * Default provider for single-instance / dev: uses the shared OpenCode
- * from env vars rather than provisioning per-user containers.
+ * Default provider: per-user directory isolation under the shared OpenCode
+ * workspace. Each user gets `${OPENCODE_DIRECTORY}/sandboxes/${userId}`.
+ *
+ * - create:    mkdir per-user directory
+ * - wake:      rename .hibernated → live
+ * - hibernate: rename live → .hibernated
+ * - recycle:   rm -rf the user directory
  */
-class DefaultSandboxProvider implements SandboxProvider {
-  async create(_sandboxId: string, _userId: string) {
-    const baseUrl = process.env.OPENCODE_BASE_URL?.trim() || 'http://127.0.0.1:4096'
-    const directory = process.env.OPENCODE_DIRECTORY?.trim() || '/tmp/sandbox'
-    return { opencode_base_url: baseUrl, opencode_directory: directory }
+export class DefaultSandboxProvider implements SandboxProvider {
+  private baseUrl(): string {
+    return process.env.OPENCODE_BASE_URL?.trim() || 'http://127.0.0.1:4096'
   }
-  async wake(_sandboxId: string) { /* no-op for default */ }
-  async hibernate(_sandboxId: string) { /* no-op for default */ }
-  async recycle(_sandboxId: string) { /* no-op for default */ }
+  private baseDir(): string {
+    return process.env.OPENCODE_DIRECTORY?.trim() || '/tmp/sandbox'
+  }
+  private userDir(userId: string): string {
+    const safe = userId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    return path.join(this.baseDir(), 'sandboxes', safe)
+  }
+  private hibernatedDir(userId: string): string {
+    return this.userDir(userId) + '.hibernated'
+  }
+
+  async create(_sandboxId: string, userId: string) {
+    const dir = this.userDir(userId)
+    await fs.mkdir(dir, { recursive: true })
+    return { opencode_base_url: this.baseUrl(), opencode_directory: dir }
+  }
+
+  async wake(sandboxId: string) {
+    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+    const hDir = this.hibernatedDir(userId)
+    const liveDir = this.userDir(userId)
+    const exists = await fs.stat(hDir).catch(() => null)
+    if (exists) {
+      await fs.rename(hDir, liveDir)
+    } else {
+      await fs.mkdir(liveDir, { recursive: true })
+    }
+  }
+
+  async hibernate(sandboxId: string) {
+    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+    const liveDir = this.userDir(userId)
+    const hDir = this.hibernatedDir(userId)
+    const exists = await fs.stat(liveDir).catch(() => null)
+    if (exists) {
+      await fs.rm(hDir, { recursive: true, force: true })
+      await fs.rename(liveDir, hDir)
+    }
+  }
+
+  async recycle(sandboxId: string) {
+    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+    await fs.rm(this.userDir(userId), { recursive: true, force: true })
+    await fs.rm(this.hibernatedDir(userId), { recursive: true, force: true })
+  }
 }

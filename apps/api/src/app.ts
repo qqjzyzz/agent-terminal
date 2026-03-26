@@ -16,8 +16,9 @@ import { opencodeListSessionMessages } from './opencode-messages.js'
 import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
+import type { SandboxManager } from './sandbox-binding.js'
 import { resolvePermissionDecision } from './permissions.js'
-import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken } from './auth-context.js'
+import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken, getServiceToken } from './auth-context.js'
 import { handleAgUiRequest } from './agui-adapter.js'
 import {
   CopilotRuntime,
@@ -33,17 +34,25 @@ export type AppVariables = {
 
 const HEARTBEAT_MS = 15_000
 
-export interface CreateAppOptions {
-  selfBaseUrl: string
+function parseCorsOrigins(): string[] {
+  const raw = process.env.CORS_ALLOWED_ORIGINS?.trim()
+  if (raw) return raw.split(',').map((s) => s.trim()).filter(Boolean)
+  return ['http://localhost:5173', 'http://127.0.0.1:5173']
 }
 
-export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions) {
+export interface CreateAppOptions {
+  selfBaseUrl: string
+  corsOrigins?: string[]
+}
+
+export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager) {
   const app = new Hono<{ Variables: AppVariables }>()
 
+  const corsOrigins = opts?.corsOrigins ?? parseCorsOrigins()
   app.use(
     '/*',
     cors({
-      origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
+      origin: corsOrigins,
       allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
       exposeHeaders: ['X-Trace-Id'],
@@ -337,6 +346,54 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     })
   })
 
+  app.get('/api/v1/me/sandbox/status', async (c) => {
+    const userId = c.get('userId')
+    if (!sandboxMgr) return err(c, 503, 'NO_SANDBOX_MGR', 'sandbox manager not configured')
+    const status = sandboxMgr.getStatus(userId)
+    const binding = sandboxMgr.getBinding(userId)
+    return c.json({
+      ...status,
+      opencode_base_url: binding?.opencode_base_url ?? null,
+      opencode_directory: binding?.opencode_directory ?? null,
+      last_active_at: binding?.last_active_at ?? null,
+      error_message: binding?.error_message ?? null,
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.post('/api/v1/me/sandbox/hibernate', async (c) => {
+    const userId = c.get('userId')
+    if (!sandboxMgr) return err(c, 503, 'NO_SANDBOX_MGR', 'sandbox manager not configured')
+    const ok = await sandboxMgr.hibernate(userId)
+    if (!ok) return err(c, 409, 'NOT_ACTIVE', 'sandbox is not in active state')
+    return c.json({ ok: true, status: 'hibernated', trace_id: c.get('traceId') })
+  })
+
+  app.post('/api/v1/me/sandbox/recycle', async (c) => {
+    const userId = c.get('userId')
+    if (!sandboxMgr) return err(c, 503, 'NO_SANDBOX_MGR', 'sandbox manager not configured')
+    const ok = await sandboxMgr.recycle(userId)
+    if (!ok) return err(c, 404, 'NOT_FOUND', 'no sandbox binding found')
+    return c.json({ ok: true, status: 'recycled', trace_id: c.get('traceId') })
+  })
+
+  app.post('/api/v1/me/sandbox/wake', async (c) => {
+    const userId = c.get('userId')
+    if (!sandboxMgr) return err(c, 503, 'NO_SANDBOX_MGR', 'sandbox manager not configured')
+    try {
+      const binding = await sandboxMgr.waitForReady(userId)
+      return c.json({
+        sandbox_id: binding.sandbox_id,
+        status: binding.status,
+        opencode_directory: binding.opencode_directory,
+        trace_id: c.get('traceId'),
+      })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 504, 'SANDBOX_TIMEOUT', msg)
+    }
+  })
+
   app.get('/api/v1/skills/catalog', async (c) => {
     const catalog = await skills.listCatalog()
     return c.json({ catalog, trace_id: c.get('traceId') })
@@ -524,11 +581,10 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   // --- CopilotKit Runtime endpoint ---
   // Bridge CopilotKit to the AG-UI endpoint which proxies OpenCode.
   const selfBase = opts?.selfBaseUrl || `http://localhost:${process.env.PORT || 3000}`
-  const serviceToken = process.env.INTERNAL_SERVICE_TOKEN?.trim()
-  const aguiHeaders: Record<string, string> = {}
-  if (serviceToken) {
-    aguiHeaders['X-Service-Token'] = serviceToken
-    aguiHeaders['X-Service-User'] = 'copilotkit'
+  const serviceToken = getServiceToken()
+  const aguiHeaders: Record<string, string> = {
+    'X-Service-Token': serviceToken,
+    'X-Service-User': 'copilotkit',
   }
   const aguiAgent = new HttpAgent({ url: `${selfBase}/api/v1/agui`, headers: aguiHeaders })
 

@@ -9,6 +9,7 @@
  */
 
 import { createRemoteJWKSet, jwtVerify, importSPKI, type JWTPayload } from 'jose'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import type { KeyObject } from 'node:crypto'
 
 let _jwks: ReturnType<typeof createRemoteJWKSet> | null = null
@@ -108,12 +109,41 @@ export async function resolveUserIdFromRequest(
   return null
 }
 
+let _autoServiceToken: string | null = null
+
 /**
- * Validate an internal service-to-service token.
- * Hono ↔ sandbox calls use a shared secret (INTERNAL_SERVICE_TOKEN).
+ * Ensure INTERNAL_SERVICE_TOKEN is available, auto-generating if the env var
+ * is not set. Call once at startup — logs a warning when auto-generating so
+ * operators know to configure it explicitly in production.
+ */
+export function ensureServiceToken(): string {
+  const fromEnv = process.env.INTERNAL_SERVICE_TOKEN?.trim()
+  if (fromEnv) {
+    _autoServiceToken = null
+    return fromEnv
+  }
+  if (!_autoServiceToken) {
+    _autoServiceToken = randomUUID()
+    console.warn(
+      '[auth] INTERNAL_SERVICE_TOKEN not set — auto-generated for this process. ' +
+        'Set INTERNAL_SERVICE_TOKEN in production to ensure stable service-to-service auth.',
+    )
+  }
+  return _autoServiceToken
+}
+
+/** Return the active service token (env or auto-generated). */
+export function getServiceToken(): string {
+  return ensureServiceToken()
+}
+
+/**
+ * Validate an internal service-to-service token using constant-time
+ * comparison to prevent timing side-channels.
  */
 export function validateServiceToken(token: string | undefined): boolean {
-  const expected = process.env.INTERNAL_SERVICE_TOKEN?.trim()
-  if (!expected) return false
-  return token === expected
+  if (!token) return false
+  const expected = ensureServiceToken()
+  if (token.length !== expected.length) return false
+  return timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(expected, 'utf8'))
 }
