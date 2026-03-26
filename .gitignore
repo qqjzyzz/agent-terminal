@@ -4,3 +4,12 @@ dist/
 .env.local
 *.log
 .DS_Store
+
+# Local E2E / SQLite artifacts
+.opencode-e2e.db
+.opencode-e2e.db-shm
+.opencode-e2e.db-wal
+
+# Upstream mirrors (nested git or large trees); clone locally — see vendor/README.md
+vendor/BMAD-METHOD/
+vendor/opencode-dev/

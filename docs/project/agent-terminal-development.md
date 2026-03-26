@@ -2,8 +2,8 @@
 
 **产品定位：** 内部金融投顾平台的智能终端（对话式 Agent + 可扩展技能与工具）  
 **技术主线：** React + CopilotKit（AG-UI）+ Vite → Hono + Bun API（:3000）→ OpenCode 沙箱（Docker / MicroVM）  
-**文档版本：** 0.2.1  
-**状态：** 以 `stru.jpg` 为标准架构基线推进实现（禁用 mock/fixtures）；
+**文档版本：** 0.2.2  
+**状态：** 以 `assets/diagrams/stru.jpg` 为标准架构基线推进实现（禁用 mock/fixtures）；
 
 ## 目录
 
@@ -64,12 +64,12 @@
 4. OpenCode 经内部 LLM 网关决策并执行工具（Bash / 文件 / MCP 等）。
 5. 执行过程与结果通过 **SSE 事件流** 返回应用层，再推送至前端；对话链路不依赖 mock agent。
 6. 技能变更经 Skills Service：向内网技能源 **`git clone`**（架构图中 **AI Marketplace**）→ 校验 → **`SKILL.md` 等上传**至沙箱 `.claude/skills/`，并与 `AGENTS.md` 同步策略一致；卸载则删除沙箱内对应技能产物并回写 `AGENTS.md`（与安装对称，见 §4.2）。
-7. **Stargate（可选）：** 若内网要求经统一通道透出，沙箱内 **工具执行**与 **SSE 事件流**可按约定接入 Stargate（如消息、可观测或部署面能力，以实现为准）；**主路径**仍为 Bun Proxy ↔ Hono ↔ 浏览器，与 [`assets/agent-terminal-architecture.png`](assets/agent-terminal-architecture.png) 一致。
+7. **Stargate（可选）：** 若内网要求经统一通道透出，沙箱内 **工具执行**与 **SSE 事件流**可按约定接入 Stargate（如消息、可观测或部署面能力，以实现为准）；**主路径**仍为 Bun Proxy ↔ Hono ↔ 浏览器，与 [`assets/agent-terminal-architecture.png`](../../assets/agent-terminal-architecture.png) 一致。
 8. **架构图与 AI Marketplace / SSE：** 产品架构图上 **AI Marketplace** 与 **SSE 事件流**之间的连线多表示目录侧消费、可观测或运营统计等能力，**非聊天主路径必经步骤**；是否实现、对接协议以内网规范为准，避免将图示理解为「所有 SSE 必须经 Marketplace」。
 
 ### 2.3 架构示意图引用
 
-- **权威示意图（仓库内）：** 与本节及第 4 节对照使用时，以 **`assets/agent-terminal-architecture.svg`**（矢量，便于与产品原稿逐块对齐编辑）及导出的 **`assets/agent-terminal-architecture.png`**（位图预览）为准，标题均为 *Agent Terminal — System Architecture*，副标题与 **`stru.jpg`**（仓库根目录对照稿）一致：**React + CopilotKit (AG-UI) → Hono API → OpenCode Sandbox**。
+- **权威示意图（仓库内）：** 与本节及第 4 节对照使用时，以 **[`assets/agent-terminal-architecture.svg`](../../assets/agent-terminal-architecture.svg)**（矢量，便于与产品原稿逐块对齐编辑）及导出的 **[`assets/agent-terminal-architecture.png`](../../assets/agent-terminal-architecture.png)**（位图预览）为准，标题均为 *Agent Terminal — System Architecture*，副标题与 **`assets/diagrams/stru.jpg`**（对照稿）一致：**React + CopilotKit (AG-UI) → Hono API → OpenCode Sandbox**。
 - **与 `stru.jpg` 对齐要点：** 四层分色（Browser / App / Sandbox / External）；Browser 内 React SPA、CopilotChat（AG-UI 协议）、Skills/Session 管理与 Vite :5173；App 内 REST、AG-UI Runtime、EventBus、Skills 服务（git clone→upload）、OpenCodeClient；**虚线「git clone」**由 **AI Marketplace** 指向 **Skills 服务**（内网目录拉取）；**虚线「upload SKILL.md」**由 **Skills 服务** 至 **Bun Proxy**；Sandbox 内 Bun Proxy :8080、OpenCode :4096、`.claude/skills/` 与 **AGENTS.md** 双向 **sync**、LLM 调用 / 工具执行（Bash·文件·MCP）/ SSE 事件流与内核互联；External 含 LLM Gateway、Stargate（可选）、AI Marketplace。
 - **拓扑摘要：** Browser → Hono（:3000）→ Sandbox（Bun Proxy :8080 → OpenCode :4096）→ External（LLM 网关、内网技能 Git、可选 Stargate）。
 - **维护约定：** 改图请优先编辑 **SVG** 后重新导出 PNG（如 macOS：`qlmanage -t -s 2400 -o assets assets/agent-terminal-architecture.svg` 再覆盖 `agent-terminal-architecture.png`），并同步修订本文档第 2、3、4 节与附录 A。
@@ -162,7 +162,7 @@
 
 ## 7. API 设计草案
 
-以下路径与字段为**开发起点**；**版本化契约**见仓库根目录 [`docs/agent-terminal-openapi.yaml`](docs/agent-terminal-openapi.yaml)（含技能/MCP/权限扩展）。路径前缀 `/api/v1` 可调整。OpenAPI 与下表冲突时以 OpenAPI 为准（见 §12）。
+以下路径与字段为**开发起点**；**版本化契约**见 [`docs/api/agent-terminal-openapi.yaml`](../api/agent-terminal-openapi.yaml)（含技能/MCP/权限扩展）。路径前缀 `/api/v1` 可调整。OpenAPI 与下表冲突时以 OpenAPI 为准（见 §12）。
 
 ### 7.1 REST
 
@@ -206,16 +206,22 @@
 
 ```
 agent-terminal/
-├── agent-terminal-development.md   # 本开发文档
+├── docs/
+│   ├── project/      # 本开发文档、TODO 等
+│   └── api/          # `agent-terminal-openapi.yaml`（API 契约）
 ├── assets/
+│   ├── diagrams/     # `stru.jpg` 等示意/对照图
 │   ├── agent-terminal-architecture.svg   # 架构图矢量源（与 stru.jpg 对齐）
 │   └── agent-terminal-architecture.png   # 同上导出位图（与 §2.3 对应）
+├── vendor/           # 上游完整仓库副本（BMAD-METHOD、opencode-dev）；非 npm workspace 构建依赖
+├── _bmad/            # BMad 运行时配置与工作流（安装器落地路径）
+├── .cursor/skills/   # Cursor 侧技能（含 BMAD 等）
+├── .claude/skills/   # Claude Code 侧技能
 ├── apps/
 │   ├── web/          # React + Vite + CopilotKit（AG-UI）
 │   └── api/          # Hono + Bun
 ├── packages/         # 可选：共享类型、AG-UI 适配层
-├── deploy/           # Docker Compose / K8s 清单（视内网规范）
-└── docs/             # `agent-terminal-openapi.yaml`（API 契约）
+└── deploy/           # Docker Compose / K8s 清单（视内网规范）
 ```
 
 包管理：仓库根使用 npm workspaces（`apps/*`）；团队亦可统一为 `pnpm`。后端运行时以 Bun 为标准，启动脚本与部署清单需与之保持一致。
@@ -303,13 +309,14 @@ agent-terminal/
 
 | 版本 | 日期 | 说明 |
 |------|------|------|
+| 0.2.2 | 2026-03-26 | 仓库目录整理：开发文档与 TODO 迁至 `docs/project/`；OpenAPI 迁至 `docs/api/`；`stru.jpg` 迁至 `assets/diagrams/`；BMAD-METHOD / opencode-dev 迁至 `vendor/` |
 | 0.2.1 | 2026-03-25 | 优化开发文档：目录与章节命名统一为“交付主线与最终验收”；补充以 `stru.jpg` 为唯一基线的最终验收清单；继续收敛去阶段化表述 |
 | 0.2.0 | 2026-03-25 | 取消 M1/M2/M3 阶段口径，统一以 `stru.jpg` 为目标架构与交付主线 |
 | 0.1 | 2026-03-24 | 初稿：对齐架构图 + 投顾场景 + 已确认决策（含每用户一沙箱） |
 | 0.1.1 | 2026-03-24 | 开发文档移至仓库根目录 `agent-terminal-development.md` |
 | 0.1.2 | 2026-03-24 | 对齐 `stru.jpg`：图示引用、Stargate 接法、AI Marketplace 与内网 Git 用语、环境变量与附录名词 |
 | 0.1.3 | 2026-03-24 | 图示落盘至 `assets/agent-terminal-architecture.png` 并全文改引用；目录（TOC）；技能安装/卸载/同步与 Skills Service、`AGENTS.md` 对称说明；架构图 Marketplace↔SSE 连线释义 |
-| 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；早期身份方案说明（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
+| 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；早期身份方案说明（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/api/agent-terminal-openapi.yaml`（现路径）；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
 | 0.1.5 | 2026-03-25 | 架构图升级：`agent-terminal-architecture.svg` 与 `stru.jpg` 四层与数据流细节对齐；PNG 由 SVG 导出；§2.3 维护说明更新 |
 | 0.1.6 | 2026-03-25 | 对齐当前实现：明确对话链路 OpenCode-first；补充接口实现现状矩阵；收敛文档中 mock 语义为“兜底/过渡” |
 | 0.1.7 | 2026-03-25 | 按架构图收敛为真实流程：禁用 mock/fixtures；认证、会话消息、SSE、技能目录与本地联调统一为 OpenCode + 内网 Git 主路径 |

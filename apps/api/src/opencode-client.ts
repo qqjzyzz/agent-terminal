@@ -2,7 +2,7 @@
  * Minimal HTTP client for OpenCode headless server (packages/opencode serve, default :4096).
  * Uses the same headers as the desktop app: x-opencode-directory for workspace binding.
  *
- * Resilience (P1): per TODO.md — 30s timeout, exponential backoff 1/2/4s (≤3 retries),
+ * Resilience (P1): per docs/project/TODO.md — 30s timeout, exponential backoff 1/2/4s (≤3 retries),
  * circuit breaker 5 consecutive operation failures / 60s recovery, keyed by baseUrl + directory.
  */
 
@@ -12,7 +12,7 @@ export type OpencodeClientConfig = {
   auth?: { user: string; pass: string }
 }
 
-/** Quantified defaults (agent-terminal-development.md / TODO P1). */
+/** Quantified defaults (docs/project/agent-terminal-development.md / TODO P1). */
 export const OPENCODE_FETCH_TIMEOUT_MS = 30_000
 export const OPENCODE_RETRY_BACKOFF_MS = [1_000, 2_000, 4_000] as const
 export const OPENCODE_CIRCUIT_FAILURE_THRESHOLD = 5

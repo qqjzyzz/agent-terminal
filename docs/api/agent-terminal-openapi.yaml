@@ -3,7 +3,7 @@ info:
   title: Agent Terminal API
   description: |
     Hono 应用层 REST + SSE（M1 基线；含 M2 技能/MCP/权限扩展）。
-    权威契约：与本文件冲突时以本文件为准，并回写 `agent-terminal-development.md` §7。
+    权威契约：与本文件冲突时以本文件为准，并回写 `docs/project/agent-terminal-development.md` §7。
   version: 0.2.2
 
 servers:

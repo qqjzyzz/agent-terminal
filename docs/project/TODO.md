@@ -1,6 +1,6 @@
 # Agent Terminal — 待实施清单
 
-> 对照 `agent-terminal-development.md` v0.2.1 §10.2 最终验收清单与 `stru.jpg` 架构基线。  
+> 对照同目录 `agent-terminal-development.md` v0.2.1 §10.2 最终验收清单与 `assets/diagrams/stru.jpg` 架构基线。  
 > **进度巡检：** 2026-03-26（以仓库当前实现为准，PM 视角对齐「最终结果」）  
 > 状态标记：`[ ]` 未开始 · `[~]` 部分完成 / 待硬化 · `[x]` 已完成
 
