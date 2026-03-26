@@ -24,6 +24,7 @@ import {
   ExperimentalEmptyAdapter,
   copilotRuntimeNodeHttpEndpoint,
 } from '@copilotkit/runtime'
+import { HttpAgent } from '@ag-ui/client'
 
 export type AppVariables = {
   traceId: string
@@ -32,7 +33,11 @@ export type AppVariables = {
 
 const HEARTBEAT_MS = 15_000
 
-export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null) {
+export interface CreateAppOptions {
+  selfBaseUrl: string
+}
+
+export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions) {
   const app = new Hono<{ Variables: AppVariables }>()
 
   app.use(
@@ -517,7 +522,19 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   })
 
   // --- CopilotKit Runtime endpoint ---
-  const copilotRuntime = new CopilotRuntime()
+  // Bridge CopilotKit to the AG-UI endpoint which proxies OpenCode.
+  const selfBase = opts?.selfBaseUrl || `http://localhost:${process.env.PORT || 3000}`
+  const serviceToken = process.env.INTERNAL_SERVICE_TOKEN?.trim()
+  const aguiHeaders: Record<string, string> = {}
+  if (serviceToken) {
+    aguiHeaders['X-Service-Token'] = serviceToken
+    aguiHeaders['X-Service-User'] = 'copilotkit'
+  }
+  const aguiAgent = new HttpAgent({ url: `${selfBase}/api/v1/agui`, headers: aguiHeaders })
+
+  const copilotRuntime = new CopilotRuntime({
+    agents: { default: aguiAgent },
+  })
   const copilotHandler = copilotRuntimeNodeHttpEndpoint({
     runtime: copilotRuntime,
     serviceAdapter: new ExperimentalEmptyAdapter(),

@@ -39,7 +39,9 @@ sseBridge?.start()
 
 const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null)
 const mcp = new McpRegistry()
-const app = createApp(store, hub, skills, mcp, sseBridge)
+const app = createApp(store, hub, skills, mcp, sseBridge, {
+  selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
+})
 
 const port = Number(process.env.PORT) || 3000
 serve({ fetch: app.fetch, port }, (info) => {
