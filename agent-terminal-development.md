@@ -1,9 +1,9 @@
 # Agent Terminal 开发文档
 
 **产品定位：** 内部金融投顾平台的智能终端（对话式 Agent + 可扩展技能与工具）  
-**技术主线：** React + Vite（M1：`fetch` + SSE，事件形态对齐 AG-UI 子集；CopilotKit 列为 M1.5+）→ Hono API（**当前仓库：** Node + `tsx` + `@hono/node-server`，默认 :3000；Bun 仍为可选目标）→ OpenCode 沙箱（Docker / MicroVM）  
-**文档版本：** 0.1.7  
-**状态：** M1 对话与技能链路按架构图收敛为真实流程（禁用 mock/fixtures）；
+**技术主线：** React + CopilotKit（AG-UI）+ Vite → Hono + Bun API（:3000）→ OpenCode 沙箱（Docker / MicroVM）  
+**文档版本：** 0.2.1  
+**状态：** 以 `stru.jpg` 为标准架构基线推进实现（禁用 mock/fixtures）；
 
 ## 目录
 
@@ -13,10 +13,10 @@
 4. [功能需求](#4-功能需求)  
 5. [非功能需求](#5-非功能需求)  
 6. [数据与标识模型](#6-数据与标识模型)  
-7. [API 设计草案（M1）](#7-api-设计草案m1)  
+7. [API 设计草案](#7-api-设计草案)  
 8. [模块与仓库结构建议](#8-模块与仓库结构建议)  
 9. [环境与配置](#9-环境与配置)  
-10. [里程碑](#10-里程碑)  
+10. [交付主线与最终验收](#10-交付主线与最终验收)  
 11. [风险与依赖](#11-风险与依赖)  
 12. [文档维护](#12-文档维护)  
 - [附录 A：名词对照](#附录-a名词对照)  
@@ -37,9 +37,9 @@
 - 技能（Skills）来自**内网受控源**，经审批与版本固定后下发至沙箱。
 - 大模型调用**仅通过内部 Prompt / LLM 网关**，全链路可关联 `trace_id` 审计。
 
-### 1.3 非目标（当前阶段明确不做或延后）
+### 1.3 非目标（当前版本不做）
 
-- 不自研 Agent 内核替代 OpenCode（M1 以集成已定版能力为主）。
+- 不自研 Agent 内核替代 OpenCode（以集成已定版能力为主）。
 - 不接入不可信的公网「技能市场」作为默认来源。
 - 不在本文档中承诺具体供应商或牌照表述（由合规与法务单独定稿）。
 
@@ -52,7 +52,7 @@
 | 层级 | 职责 | 主要技术 |
 |------|------|----------|
 | 浏览器层 | SPA、类 Copilot 聊天（AG-UI 子集 + SSE）、技能管理 UI、会话管理 | React、Vite；（CopilotKit 集成见 §4.1） |
-| 应用层 | REST 编排、AG-UI 运行时适配、SSE 桥接、技能下发、沙箱客户端 | Hono、**Node（`tsx`）** 或可选 Bun（建议端口 3000） |
+| 应用层 | REST 编排、AG-UI 运行时适配、SSE 桥接、技能下发、沙箱客户端 | Hono + Bun（端口 3000） |
 | 沙箱层 | CORS/转发、Agent 内核、工具执行、技能与本地数据 | Bun Proxy（:8080）、OpenCode Server（:4096）、Docker/MicroVM |
 | 外部依赖 | 模型与提示词网关、内网技能目录、可选统一出口 | LLM / Prompt 网关；**AI Marketplace**（产品架构图用语，实现为**内网受控 Git**，见 `SKILLS_GIT_BASE`）；**Stargate**（若采用，见 §2.2） |
 
@@ -60,9 +60,9 @@
 
 1. 用户在浏览器输入 → 经 HTTP / AG-UI 至 Hono。
 2. Hono 校验身份、解析会话、解析用户与沙箱绑定关系。
-3. Hono 通过 OpenCodeClient 调用沙箱侧 Bun Proxy → OpenCode Server（**对话主链路默认路径**）。
+3. Hono 通过 OpenCodeClient 调用 OpenCode Server（**对话主链路**）。**实现现状（P1 书面确认）：** 当前仓库为 **Hono → OpenCode 直连**（`OPENCODE_BASE_URL`），**未** 部署独立 Bun Proxy（:8080）；与 `stru.jpg` / SVG 中的 Proxy 层仍为**目标态基线**，后续若引入 Proxy，将 OpenCode 客户端基地址与路由切至 `:8080` 即可对齐图示。
 4. OpenCode 经内部 LLM 网关决策并执行工具（Bash / 文件 / MCP 等）。
-5. 执行过程与结果通过 **SSE 事件流** 返回应用层，再推送至前端；M1 对话不再依赖 mock agent。
+5. 执行过程与结果通过 **SSE 事件流** 返回应用层，再推送至前端；对话链路不依赖 mock agent。
 6. 技能变更经 Skills Service：向内网技能源 **`git clone`**（架构图中 **AI Marketplace**）→ 校验 → **`SKILL.md` 等上传**至沙箱 `.claude/skills/`，并与 `AGENTS.md` 同步策略一致；卸载则删除沙箱内对应技能产物并回写 `AGENTS.md`（与安装对称，见 §4.2）。
 7. **Stargate（可选）：** 若内网要求经统一通道透出，沙箱内 **工具执行**与 **SSE 事件流**可按约定接入 Stargate（如消息、可观测或部署面能力，以实现为准）；**主路径**仍为 Bun Proxy ↔ Hono ↔ 浏览器，与 [`assets/agent-terminal-architecture.png`](assets/agent-terminal-architecture.png) 一致。
 8. **架构图与 AI Marketplace / SSE：** 产品架构图上 **AI Marketplace** 与 **SSE 事件流**之间的连线多表示目录侧消费、可观测或运营统计等能力，**非聊天主路径必经步骤**；是否实现、对接协议以内网规范为准，避免将图示理解为「所有 SSE 必须经 Marketplace」。
@@ -81,8 +81,8 @@
 | 决策项 | 结论 | 说明 |
 |--------|------|------|
 | 沙箱粒度 | **每用户一个沙箱** | 用户维度绑定 `sandbox_id` / 内网访问端点；会话发生在该沙箱内；需定义创建、休眠、回收与离职处理 |
-| OpenCode | **集成已定版可部署实例** | 版本锁定、变更走发布流程；M1 不自研内核 |
-| 前端协议 | **长期对齐 AG-UI** | M1 可实现 AG-UI **子集** + SSE，列出与 CopilotKit 兼容的字段与事件，后续迭代收敛完整协议 |
+| OpenCode | **集成已定版可部署实例** | 版本锁定、变更走发布流程；不自研内核 |
+| 前端协议 | **长期对齐 AG-UI** | 先对齐可用字段与事件，再持续收敛到完整协议 |
 | 技能来源 | **内网 Git + 审批发布 + 版本固定** | 禁止默认从未验证公网源拉取；发布需可追溯（变更单、审批人、版本号） |
 | 数据与模型 | **默认敏感数据不出沙箱**；**LLM 仅走内部网关** | 客户标识、持仓、合同等按数据分级处理；Hono 记录审计并与沙箱日志共用 `trace_id` |
 
@@ -92,25 +92,25 @@
 
 ### 4.1 浏览器层
 
-- **CopilotChat：** 目标为基于 AG-UI 与后端交互（CopilotKit 为推荐载体）。**M1 实现：** 自研 React 面板 + `fetch` + `EventSource`，事件名与载荷字段与后端 SSE 对齐，便于后续换挂 CopilotKit。
-- **环境变量：** `VITE_API_BASE_URL`（直连 API 时）、`VITE_AUTH_MODE`（`bearer_env`，生产/联调统一 JWT）、`VITE_SSE_USER_ID`（须与 JWT `sub` 一致，因浏览器 SSE 无法带自定义 Header）。详见 `apps/web/.env.example`。
+- **CopilotChat：** 以 CopilotKit（AG-UI）为标准交互载体；若采用自研面板，其事件名与载荷字段必须与 AG-UI 形状保持等价，保证可无缝切换与共存。
+- **环境变量：** `VITE_API_BASE_URL`（直连 API 时）、`VITE_AUTH_MODE`（`bearer_env`，生产/联调统一 JWT）、`VITE_DEV_ACCESS_TOKEN`（联调时提供 Bearer JWT）。详见 `apps/web/.env.example`。
 - **会话管理：** 创建、切换、删除（逻辑删除）会话；会话归属当前登录用户。
-- **技能管理（可 M2 完整化）：** 展示已安装技能；支持触发**安装 / 同步 / 更新 / 卸载**（实际 `git clone`、上传、删除沙箱内技能文件与 `AGENTS.md` 回写由后端 Skills Service 与沙箱路由执行；前端仅发起意图与展示状态）。
+- **技能管理：** 展示已安装技能；支持触发**安装 / 同步 / 更新 / 卸载**（实际 `git clone`、上传、删除沙箱内技能文件与 `AGENTS.md` 回写由后端 Skills Service 与沙箱路由执行；前端仅发起意图与展示状态）。
 - **开发体验：** 本地 Vite 开发服务器（如 `:5173`），通过环境变量指向 Hono 基地址。
 
 ### 4.2 应用层（Hono）
 
-- **REST API：** 用户会话 CRUD、消息提交、MCP 相关注册/配置（与内网策略一致）。
-- **对话执行（现状）：** `POST /api/v1/sessions/:id/messages` 强制走 OpenCode（Bun Proxy → OpenCode Server）；OpenCode 不可用时直接返回错误并记录审计，禁止降级 mock。
+- **REST API：** 用户会话 CRUD、消息提交；MCP 相关注册/配置属于管理面能力（非终端用户前端交互）。
+- **对话执行（现状）：** `POST /api/v1/sessions/:id/messages` 强制走 OpenCode（**当前实现为直连 OpenCode Server**，非经 Bun Proxy）；OpenCode 不可用时直接返回错误并记录审计，禁止降级 mock。
 - **AG-UI 运行时：** 将前端 AG-UI 消息与 OpenCode Agent 输入输出做适配（含错误码映射）。
 - **EventBus：** SSE 订阅与推送；权限类事件（如工具执行前确认）的桥接与超时策略。
-- **Skills Service：** 内网 `git clone` → `SKILL.md` 等校验 → 经 Bun Proxy **`/skill/*` 等路径**上传至对应用户沙箱 `.claude/skills/`；**卸载**时调用沙箱侧删除约定接口或等价操作，并保证 `AGENTS.md` 与当前技能集合一致；失败可重试与告警。
-- **OpenCodeClient：** 对沙箱 Bun Proxy 的 HTTP 客户端（超时、重试、熔断策略待量化）。
+- **Skills Service：** 内网 `git clone` → `SKILL.md` 等校验 → **目标态**经 Bun Proxy **`/skill/*` 等路径**上传至对应用户沙箱 `.claude/skills/`；**实现现状**为服务端写入 `OPENCODE_DIRECTORY` 下用户沙箱目录（与 Proxy 上传等价能力尚未经 HTTP 路由暴露）。**卸载**时删除沙箱内技能产物并回写 `AGENTS.md`；失败可重试与告警。
+- **OpenCodeClient：** 对 OpenCode（或未来 Bun Proxy）的 HTTP 客户端；**已量化**：`fetch` 统一 **30s** 超时（`AbortSignal.timeout`）、**5xx / 网络**指数退避重试 **1s / 2s / 4s**（最多 **3** 次重试）、熔断 **连续 5 次**完整调用失败 → **60s** 恢复窗口（按 `baseUrl + x-opencode-directory` 维度），实现见 `apps/api/src/opencode-client.ts`。
 - **用户-沙箱编排：** 确保「当前用户」请求始终路由到其沙箱；无沙箱时走创建/排队流程（与运维能力对齐）。
 
 ### 4.3 沙箱层
 
-- **Bun Proxy（:8080）：** CORS、请求转发、路由（含 `/skill/*` 等约定路径）。
+- **Bun Proxy（:8080）（目标态）：** CORS、请求转发、路由（含 `/skill/*` 等约定路径）。**实现现状：** 本仓库尚未部署该进程；应用层 OpenCode 与技能落盘均按直连 / 服务端写目录方式工作，见 §2.2、§4.2「实现现状」说明。
 - **OpenCode Server（:4096）：** Agent 内核；经内网调用 **LLM / Prompt 网关**；工具执行（Bash / 文件 / MCP）与 **SSE 输出**。
 - **Stargate（可选）：** 与架构图一致时，工具链路与 SSE 可**额外**接入 Stargate；不替代 Hono 对前端的 SSE 订阅，具体接口与开关由内网规范定稿。
 - **存储约定：** `.agent/` 用户数据；`.claude/skills/` 技能文件；`AGENTS.md` 与技能集合同步规则需在实现中写明。
@@ -160,9 +160,9 @@
 
 ---
 
-## 7. API 设计草案（M1）
+## 7. API 设计草案
 
-以下路径与字段为**开发起点**；**版本化契约**见仓库根目录 [`docs/agent-terminal-openapi.yaml`](docs/agent-terminal-openapi.yaml)（含 M2 技能/MCP/权限扩展）。路径前缀 `/api/v1` 可调整。OpenAPI 与下表冲突时以 OpenAPI 为准（见 §12）。
+以下路径与字段为**开发起点**；**版本化契约**见仓库根目录 [`docs/agent-terminal-openapi.yaml`](docs/agent-terminal-openapi.yaml)（含技能/MCP/权限扩展）。路径前缀 `/api/v1` 可调整。OpenAPI 与下表冲突时以 OpenAPI 为准（见 §12）。
 
 ### 7.1 REST
 
@@ -177,7 +177,7 @@
 
 **通用请求头：** `Authorization`（网关签发 JWT，必填）、`X-Request-Id` 或服务端生成 `trace_id` 并回传（响应头 `X-Trace-Id`）。
 
-**M1 身份解析（实现）：** 生产与联调统一以网关 JWT 身份为准；开发/预发仅允许 `AUTH_DEV_JWT_SUB=true` 的 JWT `sub` 解析模式（不验签，仅内网受控环境），不再保留 `Bearer mock-*` 或 `X-User-Id` 兜底身份路径。
+**身份解析（实现）：** 生产与联调统一以网关 JWT 身份为准；开发/预发仅允许 `AUTH_DEV_JWT_SUB=true` 的 JWT `sub` 解析模式（不验签，仅内网受控环境），不再保留 `Bearer mock-*` 或 `X-User-Id` 兜底身份路径。
 
 ### 7.4 接口实现现状（2026-03）
 
@@ -192,7 +192,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢（M1 子集）；身份由登录态与会话归属校验，不使用模拟参数 |
+| `GET` | `/api/v1/sessions/:id/events` | 订阅该会话事件流；事件体向 AG-UI 事件形状靠拢；身份由登录态与会话归属校验（本地联调可用 `access_token` 查询参数透传 Bearer JWT，不再使用 `user_id` 模拟参数） |
 
 **建议事件类型（示例）：** `message.delta`、`message.done`、`tool.start`、`tool.end`、`error`、`permission.request`（若启用人工确认）。
 
@@ -211,14 +211,14 @@ agent-terminal/
 │   ├── agent-terminal-architecture.svg   # 架构图矢量源（与 stru.jpg 对齐）
 │   └── agent-terminal-architecture.png   # 同上导出位图（与 §2.3 对应）
 ├── apps/
-│   ├── web/          # React + Vite（M1 自研聊天 UI；CopilotKit 可选后续）
-│   └── api/          # Hono + Node（tsx）或可选 Bun
+│   ├── web/          # React + Vite + CopilotKit（AG-UI）
+│   └── api/          # Hono + Bun
 ├── packages/         # 可选：共享类型、AG-UI 适配层
 ├── deploy/           # Docker Compose / K8s 清单（视内网规范）
 └── docs/             # `agent-terminal-openapi.yaml`（API 契约）
 ```
 
-包管理：仓库根使用 npm workspaces（`apps/*`）；团队亦可统一为 `pnpm`。后端以 Node 运行为准时可继续用 `tsx`；若迁移 Bun，需同步修订本节与启动脚本。
+包管理：仓库根使用 npm workspaces（`apps/*`）；团队亦可统一为 `pnpm`。后端运行时以 Bun 为标准，启动脚本与部署清单需与之保持一致。
 
 ---
 
@@ -229,7 +229,7 @@ agent-terminal/
 | 变量 | 说明 |
 |------|------|
 | `VITE_API_BASE_URL` | 前端（Vite）指向 Hono 根 URL；留空则走同源 `/api` 代理 |
-| `VITE_AUTH_MODE` / `VITE_DEV_ACCESS_TOKEN` / `VITE_SSE_USER_ID` | 见 `apps/web/.env.example`（联调使用真实 JWT，不使用 mock token） |
+| `VITE_AUTH_MODE` / `VITE_DEV_ACCESS_TOKEN` | 见 `apps/web/.env.example`（联调使用真实 JWT，不使用 mock token） |
 | `AUTH_DEV_JWT_SUB` | API：为 `true`/`1` 时解析 JWT `sub`（**不验签**，仅非生产） |
 | `PORT` | API 监听端口（默认 3000） |
 | `API_BASE_URL` | 文档泛称；实现上对应 `VITE_API_BASE_URL` 或反向代理前缀 |
@@ -243,19 +243,30 @@ agent-terminal/
 ### 9.2 本地开发
 
 - 启动 OpenCode（默认 `http://127.0.0.1:4096`）后，再启动 API 与 Web。
-- API 通过 `apps/api/.env` 中 `OPENCODE_BASE_URL` + `OPENCODE_DIRECTORY` 启用真实链路；M1 联调与验收仅接受该链路，不提供 mock/fixture 路径。
+- API 通过 `apps/api/.env` 中 `OPENCODE_BASE_URL` + `OPENCODE_DIRECTORY` 启用真实链路；联调与验收仅接受该链路，不提供 mock/fixture 路径。
 - 若使用 Moonshot，可在项目根新增 `.opencode/opencode.jsonc` 配置自定义 provider（`baseURL: https://api.moonshot.cn/v1`，`apiKey: {env:KIMI_API_KEY}`）。
 - 联调前先验证：`GET /api/v1/me/sandbox` 返回 `status: "opencode"` 且 `base_url` 指向有效沙箱端点；若非 `opencode` 状态，应阻断提测。
 
 ---
 
-## 10. 里程碑
+## 10. 交付主线与最终验收
 
-| 阶段 | 目标 | 验收要点 |
+### 10.1 交付主线（按 `stru.jpg`）
+
+| 主线 | 目标 | 验收要点 |
 |------|------|----------|
-| **M1** | 竖切：登录用户 → 会话 → 消息 → 用户专属沙箱 → SSE 回前端 | 端到端演示；`trace_id` 贯穿；仅允许真实 OpenCode 链路 |
-| **M2** | EventBus 完善、Skills Service 全流程、MCP 登记与权限确认 | 内网技能发布流水线打通；审计字段齐全 |
-| **M3** | 规模化部署、可观测性、沙箱自动回收与高可用 | 与运维 SLA 对齐；压力与故障演练 |
+| **对话链路** | 登录用户 → 会话 → 消息 → 用户专属沙箱 → SSE 回前端 | 端到端演示；`trace_id` 贯穿；仅允许真实 OpenCode 链路 |
+| **技能链路** | Skills Service 完成目录读取、安装/同步/卸载与 `AGENTS.md` 一致性 | 技能目录、沙箱文件与 API 返回状态一致；失败可重试并可追踪 |
+| **治理与运维** | 权限确认、审计可观测、资源回收与稳定性 | 压测与故障演练可复现；与运维 SLA 对齐 |
+
+### 10.2 最终验收清单（唯一基线：`stru.jpg`）
+
+- [ ] **分层一致：** Browser / App / Sandbox / External 四层结构、关键组件命名与连接关系与图示一致。  
+- [ ] **主链路闭环：** 浏览器输入 → Hono API → Bun Proxy → OpenCode Server → SSE 回前端，全程可观测、可复现。  
+- [ ] **技能链路闭环：** Skills Service 完成目录读取、安装/同步/卸载，沙箱 `.claude/skills/` 与 `AGENTS.md` 保持一致。  
+- [ ] **外部依赖口径一致：** LLM 调用仅走内部网关；AI Marketplace 按内网受控 Git 口径实现；Stargate 为可选增强链路。  
+- [ ] **安全与审计达标：** 身份鉴权、权限确认、`trace_id` 贯穿、关键日志可追溯。  
+- [ ] **禁用兜底分支：** 验收环境不允许 mock/fixture 对话链路与绕过鉴权路径。  
 
 ---
 
@@ -263,7 +274,7 @@ agent-terminal/
 
 - **OpenCode 版本与接口稳定性：** 需锁定版本并订阅变更说明。
 - **每用户沙箱成本：** 与财务/运维评估上限与休眠策略。
-- **身份体系对接：** SSO/JWT 字段与沙箱创建时序若未定时，阻塞 M1 联调。
+- **身份体系对接：** SSO/JWT 字段与沙箱创建时序若未定时，阻塞联调。
 - **LLM 网关能力：** 流式、限流、内容安全策略需提前对齐。
 
 ---
@@ -292,11 +303,15 @@ agent-terminal/
 
 | 版本 | 日期 | 说明 |
 |------|------|------|
+| 0.2.1 | 2026-03-25 | 优化开发文档：目录与章节命名统一为“交付主线与最终验收”；补充以 `stru.jpg` 为唯一基线的最终验收清单；继续收敛去阶段化表述 |
+| 0.2.0 | 2026-03-25 | 取消 M1/M2/M3 阶段口径，统一以 `stru.jpg` 为目标架构与交付主线 |
 | 0.1 | 2026-03-24 | 初稿：对齐架构图 + 投顾场景 + 已确认决策（含每用户一沙箱） |
 | 0.1.1 | 2026-03-24 | 开发文档移至仓库根目录 `agent-terminal-development.md` |
 | 0.1.2 | 2026-03-24 | 对齐 `stru.jpg`：图示引用、Stargate 接法、AI Marketplace 与内网 Git 用语、环境变量与附录名词 |
 | 0.1.3 | 2026-03-24 | 图示落盘至 `assets/agent-terminal-architecture.png` 并全文改引用；目录（TOC）；技能安装/卸载/同步与 Skills Service、`AGENTS.md` 对称说明；架构图 Marketplace↔SSE 连线释义 |
-| 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；M1 身份（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
+| 0.1.4 | 2026-03-25 | 对齐实现：Node+Hono 运行时说明；早期身份方案说明（mock / 可选 JWT `sub` / `X-User-Id`）；`docs/agent-terminal-openapi.yaml`；前端 `VITE_*` 与 SSE 兜底；架构图资产就位说明 |
 | 0.1.5 | 2026-03-25 | 架构图升级：`agent-terminal-architecture.svg` 与 `stru.jpg` 四层与数据流细节对齐；PNG 由 SVG 导出；§2.3 维护说明更新 |
 | 0.1.6 | 2026-03-25 | 对齐当前实现：明确对话链路 OpenCode-first；补充接口实现现状矩阵；收敛文档中 mock 语义为“兜底/过渡” |
 | 0.1.7 | 2026-03-25 | 按架构图收敛为真实流程：禁用 mock/fixtures；认证、会话消息、SSE、技能目录与本地联调统一为 OpenCode + 内网 Git 主路径 |
+| 0.1.8 | 2026-03-25 | 明确以 `stru.jpg` 为架构标准：技术主线、应用层运行时与前端 CopilotKit（AG-UI）口径统一到图示表达 |
+| 0.1.9 | 2026-03-25 | 收敛前端展示边界：下线终端用户侧 MCP 登记交互，MCP 定位为沙箱内部工具能力与管理面配置 |

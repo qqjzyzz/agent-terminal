@@ -10,13 +10,13 @@
 
 | 交付主线（§10.1） | 当前状态 | 主要缺口 |
 |------------------|----------|----------|
-| **对话链路**（浏览器 → Hono → OpenCode → SSE） | **[x] 可联调** | CORS 环境变量化完成；INTERNAL_SERVICE_TOKEN 自动生成 + timingSafeEqual；OpenCode 客户端无统一超时/重试/熔断（P1） |
+| **对话链路**（浏览器 → Hono → OpenCode → SSE） | **[x] 可联调** | CORS 环境变量化完成；INTERNAL_SERVICE_TOKEN 自动生成 + timingSafeEqual；OpenCode 客户端已统一超时/重试/熔断（见 `opencode-client.ts`） |
 | **技能链路**（目录 → 安装/同步 → 沙箱 `.claude/skills` + `AGENTS.md`） | **[~] 闭环** | 目录为 `SKILLS_GIT_BASE` 本地路径扫描 + 直写 `OPENCODE_DIRECTORY`；**未**经独立 Bun Proxy `:8080` / `/skill/*` HTTP 上传 |
 | **治理与运维**（权限、审计、回收、多实例） | **[~] 部分达标** | 沙箱每用户隔离 + hibernate/recycle 已实现；审计未结构化落盘；MCP 仍内存；无 `deploy/`、`/healthz`；`SessionSseHub` 单进程 |
 
 **§10.2 最终验收清单（镜像）**
 
-- [~] 分层与命名与架构图大体一致；Bun Proxy 层在实现中仍为**架构缺口**（当前为 Hono 直连 OpenCode）。
+- [~] 分层与命名与架构图大体一致；Bun Proxy 层在实现中仍为**架构缺口**（当前为 Hono 直连 OpenCode，已在 `agent-terminal-development.md` §2.2 / §4.2 / §4.3 **书面确认**）。
 - [x] 主链路可演示；认证与服务令牌硬化完成。
 - [~] 技能安装/同步/卸载与 `AGENTS.md` 在**单工作区**模型下可用。
 - [~] 安全达标（CORS 可配置、timingSafeEqual、OpenCode 公网校验）；审计留存策略仍为 P2。
@@ -73,17 +73,17 @@
 
 - [~] **评估结论（实现现状）：** 技能与对话由 Hono 直连 OpenCode workspace；**独立 Bun Proxy (:8080) 未实现**
 - [ ] 若保留 Proxy：CORS、转发、`/skill/*` 路由
-- [ ] 若采用直连：在 `agent-terminal-development.md` / 架构图中 **书面确认「直连架构」** 并替换图示中的 Proxy 层
+- [x] 若采用直连：在 `agent-terminal-development.md` / 架构图中 **书面确认「直连架构」** 并替换图示中的 Proxy 层（**已完成文档确认**；SVG/PNG 图示仍保留目标态 Proxy，未替换）
 - [ ] 技能上传由「服务端写本地/OpenCode 目录」升级为 **经 Proxy 的 HTTP 上传**（与 §4.3 严格对齐时）
 
 > 参考：§4.3、§2.2
 
 ### 6. OpenCodeClient 韧性策略
 
-- [ ] 请求超时：`opencode-client.ts` 中 `fetch` 尚无统一 `AbortController` 超时
-- [ ] 5xx / 网络指数退避重试（建议 ≤3 次）
-- [ ] 简易熔断（建议阈值与窗口见原条）
-- [ ] 量化：超时 30s、退避 1/2/4s、熔断 5 次 / 恢复 60s
+- [x] 请求超时：`opencode-client.ts` 中 `fetch` 统一 `AbortSignal.timeout(30s)`（与用户 `signal` 合并）
+- [x] 5xx / 网络指数退避重试（≤3 次重试，退避 1/2/4s）
+- [x] 简易熔断：连续 5 次完整调用失败 → 60s 拒绝新请求（`OpencodeCircuitOpenError`）
+- [x] 量化：超时 30s、退避 1/2/4s、熔断 5 次 / 恢复 60s（Vitest：`opencode-client.test.ts`）
 
 > 参考：§4.2
 
@@ -188,3 +188,4 @@
 |------|------|
 | 2026-03-26 | 按当前代码复核 P0 勾选；区分应用内令牌与沙箱 mTLS；沙箱 Provider 默认实现降级为 `[~]`；增加 §10.2 镜像摘要与 OpenAPI 缺口 |
 | 2026-03-26 | **P0 开发完成**：INTERNAL_SERVICE_TOKEN 硬化（timingSafeEqual + 自动生成）；CORS 环境变量化 + OpenCode 公网校验；DefaultSandboxProvider 每用户目录隔离 + hibernate/recycle 真实逻辑；SandboxManager.waitForReady + 管理端点 |
+| 2026-03-26 | **P1 部分完成**：OpenCodeClient 韧性（30s 超时、1/2/4s 重试、5/60s 熔断）+ `opencode-client.test.ts`；`agent-terminal-development.md` 书面确认 Hono 直连 OpenCode 与技能目录写入现状 |

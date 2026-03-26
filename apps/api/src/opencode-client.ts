@@ -1,12 +1,155 @@
 /**
  * Minimal HTTP client for OpenCode headless server (packages/opencode serve, default :4096).
  * Uses the same headers as the desktop app: x-opencode-directory for workspace binding.
+ *
+ * Resilience (P1): per TODO.md — 30s timeout, exponential backoff 1/2/4s (≤3 retries),
+ * circuit breaker 5 consecutive operation failures / 60s recovery, keyed by baseUrl + directory.
  */
 
 export type OpencodeClientConfig = {
   baseUrl: string
   directory: string
   auth?: { user: string; pass: string }
+}
+
+/** Quantified defaults (agent-terminal-development.md / TODO P1). */
+export const OPENCODE_FETCH_TIMEOUT_MS = 30_000
+export const OPENCODE_RETRY_BACKOFF_MS = [1_000, 2_000, 4_000] as const
+export const OPENCODE_CIRCUIT_FAILURE_THRESHOLD = 5
+export const OPENCODE_CIRCUIT_RECOVERY_MS = 60_000
+
+export class OpencodeCircuitOpenError extends Error {
+  override readonly name = 'OpencodeCircuitOpenError'
+  constructor(
+    readonly circuitKey: string,
+    readonly reopenAt: number,
+  ) {
+    super(`OpenCode circuit open for ${circuitKey} until ${new Date(reopenAt).toISOString()}`)
+  }
+}
+
+export function circuitKey(cfg: OpencodeClientConfig): string {
+  return `${cfg.baseUrl}::${cfg.directory}`
+}
+
+type CircuitBucket = { failures: number; openUntil: number }
+
+const circuitBuckets = new Map<string, CircuitBucket>()
+
+/** Test hook: clear circuit state between Vitest cases. */
+export function resetOpencodeResilienceState(): void {
+  circuitBuckets.clear()
+}
+
+function circuitCheck(key: string): void {
+  const b = circuitBuckets.get(key)
+  if (!b) return
+  const now = Date.now()
+  if (b.openUntil > now) {
+    throw new OpencodeCircuitOpenError(key, b.openUntil)
+  }
+  if (b.openUntil > 0 && b.openUntil <= now) {
+    circuitBuckets.set(key, { failures: 0, openUntil: 0 })
+  }
+}
+
+function circuitOnSuccess(key: string): void {
+  circuitBuckets.delete(key)
+}
+
+function circuitOnFailure(key: string): void {
+  let b = circuitBuckets.get(key) ?? { failures: 0, openUntil: 0 }
+  const now = Date.now()
+  if (b.openUntil > now) return
+  b.failures += 1
+  if (b.failures >= OPENCODE_CIRCUIT_FAILURE_THRESHOLD) {
+    b = { failures: 0, openUntil: now + OPENCODE_CIRCUIT_RECOVERY_MS }
+  }
+  circuitBuckets.set(key, b)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+function isRetriableHttpStatus(status: number): boolean {
+  return status >= 500
+}
+
+function mergeTimeoutSignal(timeoutMs: number, user?: AbortSignal): AbortSignal {
+  const t = AbortSignal.timeout(timeoutMs)
+  return user ? AbortSignal.any([t, user]) : t
+}
+
+/**
+ * Fetch with timeout, 5xx/network retries, and circuit breaker accounting on final failure.
+ * 4xx responses do not retry and do not advance the failure counter.
+ */
+export async function opencodeResilientFetch(
+  cfg: OpencodeClientConfig,
+  pathname: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const key = circuitKey(cfg)
+  circuitCheck(key)
+
+  if (init.signal?.aborted) {
+    throw init.signal.reason instanceof Error ? init.signal.reason : new Error('aborted')
+  }
+
+  const url = `${cfg.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`
+  const maxAttempts = 1 + OPENCODE_RETRY_BACKOFF_MS.length
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (init.signal?.aborted) {
+      throw init.signal.reason instanceof Error ? init.signal.reason : new Error('aborted')
+    }
+
+    const signal = mergeTimeoutSignal(OPENCODE_FETCH_TIMEOUT_MS, init.signal)
+
+    try {
+      const res = await fetch(url, { ...init, signal })
+
+      if (isRetriableHttpStatus(res.status)) {
+        if (attempt < maxAttempts - 1) {
+          await res.arrayBuffer().catch(() => {})
+          await sleep(OPENCODE_RETRY_BACKOFF_MS[attempt])
+          continue
+        }
+        circuitOnFailure(key)
+        return res
+      }
+
+      circuitOnSuccess(key)
+      return res
+    } catch (e) {
+      const userAbort = Boolean(init.signal?.aborted)
+      const retriable =
+        !userAbort &&
+        attempt < maxAttempts - 1 &&
+        (e instanceof TypeError ||
+          (e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError')))
+
+      if (retriable) {
+        await sleep(OPENCODE_RETRY_BACKOFF_MS[attempt])
+        continue
+      }
+
+      circuitOnFailure(key)
+
+      if (e instanceof Error && e.name === 'AbortError' && !userAbort) {
+        throw new Error(`opencode timeout after ${OPENCODE_FETCH_TIMEOUT_MS}ms`)
+      }
+      if (e instanceof Error && e.name === 'TimeoutError' && !userAbort) {
+        throw new Error(`opencode timeout after ${OPENCODE_FETCH_TIMEOUT_MS}ms`)
+      }
+
+      const msg = e instanceof Error ? e.message : String(e)
+      throw new Error(`opencode unreachable at ${cfg.baseUrl}: ${msg}`)
+    }
+  }
+
+  throw new Error('opencodeResilientFetch: exhausted retries')
 }
 
 export function readOpencodeConfig(): OpencodeClientConfig | null {
@@ -20,7 +163,7 @@ export function readOpencodeConfig(): OpencodeClientConfig | null {
   return { baseUrl: baseUrl.replace(/\/$/, ''), directory, auth }
 }
 
-function headers(cfg: OpencodeClientConfig, extra?: Record<string, string>, json = true): HeadersInit {
+function baseHeaders(cfg: OpencodeClientConfig, extra?: Record<string, string>, json = true): HeadersInit {
   const h = new Headers(extra)
   if (json) h.set('Content-Type', 'application/json')
   h.set('x-opencode-directory', cfg.directory)
@@ -33,9 +176,9 @@ function headers(cfg: OpencodeClientConfig, extra?: Record<string, string>, json
 
 /** POST without JSON body (some OpenCode routes use empty body). */
 export async function opencodePostEmpty(cfg: OpencodeClientConfig, pathname: string): Promise<void> {
-  const res = await fetch(`${cfg.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, {
+  const res = await opencodeResilientFetch(cfg, pathname, {
     method: 'POST',
-    headers: headers(cfg, undefined, false),
+    headers: baseHeaders(cfg, undefined, false),
   })
   const text = await res.text()
   if (!res.ok) throw new Error(`opencode POST ${pathname} ${res.status}: ${text.slice(0, 400)}`)
@@ -43,17 +186,11 @@ export async function opencodePostEmpty(cfg: OpencodeClientConfig, pathname: str
 
 export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: string): Promise<{ id: string; title?: string; time?: { created: number } }> {
   const body = title ? JSON.stringify({ title }) : '{}'
-  let res: Response
-  try {
-    res = await fetch(`${cfg.baseUrl}/session`, {
-      method: 'POST',
-      headers: headers(cfg),
-      body,
-    })
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e)
-    throw new Error(`opencode unreachable at ${cfg.baseUrl}: ${msg}`)
-  }
+  const res = await opencodeResilientFetch(cfg, '/session', {
+    method: 'POST',
+    headers: baseHeaders(cfg),
+    body,
+  })
   const text = await res.text()
   if (!res.ok) {
     throw new Error(`opencode session create ${res.status}: ${text.slice(0, 500)}`)
@@ -64,9 +201,9 @@ export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: s
 }
 
 export async function opencodeDeleteSession(cfg: OpencodeClientConfig, sessionId: string): Promise<void> {
-  const res = await fetch(`${cfg.baseUrl}/session/${encodeURIComponent(sessionId)}`, {
+  const res = await opencodeResilientFetch(cfg, `/session/${encodeURIComponent(sessionId)}`, {
     method: 'DELETE',
-    headers: headers(cfg, { Accept: 'application/json' }, false),
+    headers: baseHeaders(cfg, { Accept: 'application/json' }, false),
   })
   if (!res.ok && res.status !== 404) {
     const text = await res.text()
@@ -80,9 +217,9 @@ export async function opencodeJson<T>(
   pathname: string,
   body?: unknown,
 ): Promise<T> {
-  const res = await fetch(`${cfg.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, {
+  const res = await opencodeResilientFetch(cfg, pathname, {
     method,
-    headers: headers(cfg, undefined, body !== undefined),
+    headers: baseHeaders(cfg, undefined, body !== undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   const text = await res.text()
@@ -98,9 +235,9 @@ export async function opencodeSendMessage(
   sessionId: string,
   userText: string,
 ): Promise<unknown> {
-  const res = await fetch(`${cfg.baseUrl}/session/${encodeURIComponent(sessionId)}/message`, {
+  const res = await opencodeResilientFetch(cfg, `/session/${encodeURIComponent(sessionId)}/message`, {
     method: 'POST',
-    headers: headers(cfg),
+    headers: baseHeaders(cfg),
     body: JSON.stringify({
       parts: [{ type: 'text', text: userText }],
     }),
@@ -139,9 +276,9 @@ export async function opencodeGlobalHealth(
   cfg: OpencodeClientConfig,
 ): Promise<{ healthy: true; version: string } | null> {
   try {
-    const res = await fetch(`${cfg.baseUrl}/global/health`, {
+    const res = await opencodeResilientFetch(cfg, '/global/health', {
       method: 'GET',
-      headers: headers(cfg, { Accept: 'application/json' }, false),
+      headers: baseHeaders(cfg, { Accept: 'application/json' }, false),
     })
     if (!res.ok) return null
     return (await res.json()) as { healthy: true; version: string }
