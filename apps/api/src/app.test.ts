@@ -6,6 +6,7 @@ import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { SkillRegistry } from './skill-registry.js'
 import { SkillsService } from './skills-service.js'
+import type { MarketplaceClient } from './marketplace-client.js'
 import { McpRegistry } from './mcp-registry.js'
 import { SandboxManager, type SandboxProvider } from './sandbox-binding.js'
 import { ensureServiceToken } from './auth-context.js'
@@ -32,10 +33,10 @@ function svcHdr(user = 'service') {
   }
 }
 
-function makeSystem(opts?: { withSandboxMgr?: boolean }) {
+function makeSystem(opts?: { withSandboxMgr?: boolean; marketplace?: MarketplaceClient | null }) {
   const store = new SessionStore()
   const hub = new SessionSseHub()
-  const skills = new SkillsService(new SkillRegistry(), catalogPath)
+  const skills = new SkillsService(new SkillRegistry(), catalogPath, null, opts?.marketplace ?? null)
   const mcp = new McpRegistry()
 
   let sandboxMgr: SandboxManager | undefined
@@ -353,6 +354,48 @@ describe('M1 API', () => {
     expect(res.status).toBe(200)
     const body = (await res.json()) as { catalog: unknown[] }
     expect(Array.isArray(body.catalog)).toBe(true)
+  })
+
+  it('marketplace search returns empty when SkillsService has no MarketplaceClient (default test harness)', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/marketplace/search?q=ab', { headers: hdr('u1') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { results: unknown[] }
+    expect(body.results).toEqual([])
+  })
+
+  it('marketplace search returns results when MarketplaceClient is wired', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const fakeMarketplace = {
+      get enabled() {
+        return true
+      },
+      search: vi.fn(async () => [
+        {
+          slug: 'demo-skill',
+          owner: 'acme',
+          name: 'Demo',
+          description: 'test',
+          source_repo: 'acme/skills',
+          total_installs: 1,
+        },
+      ]),
+    } as unknown as MarketplaceClient
+
+    const { app } = makeSystem({ marketplace: fakeMarketplace })
+    const res = await app.request('/api/v1/skills/marketplace/search?q=ab', { headers: hdr('u1') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { results: { slug: string }[] }
+    expect(body.results).toHaveLength(1)
+    expect(body.results[0].slug).toBe('demo-skill')
+  })
+
+  it('marketplace search rejects q shorter than 2 chars', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/skills/marketplace/search?q=a', { headers: hdr('u1') })
+    expect(res.status).toBe(400)
   })
 
   it('list installed skills returns empty initially', async () => {

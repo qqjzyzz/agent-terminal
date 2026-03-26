@@ -375,7 +375,10 @@ export function App() {
   }
 
   async function searchMarketplace() {
-    if (!mktQuery.trim() || mktQuery.trim().length < 2) return
+    if (!mktQuery.trim() || mktQuery.trim().length < 2) {
+      setStatus('搜索关键词至少需要 2 个字符')
+      return
+    }
     setMktSearching(true)
     setMktResults([])
     try {
