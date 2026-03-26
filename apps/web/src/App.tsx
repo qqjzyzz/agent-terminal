@@ -389,9 +389,32 @@ export function App() {
         setStatus(`搜索失败: ${await parseApiError(r)}`)
         return
       }
-      const j = (await r.json()) as { results: MarketplaceResult[] }
+      const j = (await r.json()) as {
+        results: MarketplaceResult[]
+        marketplace?: {
+          contacted: boolean
+          base_url: string
+          requested_url: string
+          http_status: number | null
+          error: string | null
+        }
+      }
       setMktResults(Array.isArray(j.results) ? j.results : [])
-      if (!j.results?.length) setStatus('未找到匹配的技能')
+      const m = j.marketplace
+      if (j.results?.length) {
+        setStatus(
+          m?.contacted
+            ? `已连接市场 ${m.base_url || '（Hub）'} · ${j.results.length} 条`
+            : `找到 ${j.results.length} 条结果`,
+        )
+      } else if (m?.error === 'marketplace_not_configured') {
+        setStatus('市场未配置：API 未注入 MarketplaceClient（检查进程是否用 index.ts 启动）')
+      } else if (m?.error) {
+        const http = m.http_status != null ? ` HTTP ${m.http_status}` : ''
+        setStatus(`已请求市场但未拿到结果${http}：${m.error}`)
+      } else {
+        setStatus('市场已返回空列表（无匹配技能）')
+      }
     } catch {
       setStatus('搜索请求失败')
     } finally {

@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { InstalledSkill } from './skill-registry.js'
 import { SkillRegistry } from './skill-registry.js'
-import type { MarketplaceClient, MarketplaceSearchResult } from './marketplace-client.js'
+import type { MarketplaceClient, MarketplaceSearchOutcome } from './marketplace-client.js'
 
 export type CatalogSkill = { skill_ref: string; name: string; description: string }
 
@@ -51,9 +51,20 @@ export class SkillsService {
     return out.sort((a, b) => a.skill_ref.localeCompare(b.skill_ref))
   }
 
-  /** Search the external AI Marketplace. */
-  async searchMarketplace(query: string, limit = 10): Promise<MarketplaceSearchResult[]> {
-    if (!this.marketplace?.enabled) return []
+  /** Search the external AI Marketplace (server-side fetch to Hub origin). */
+  async searchMarketplace(query: string, limit = 10): Promise<MarketplaceSearchOutcome> {
+    if (!this.marketplace?.enabled) {
+      return {
+        results: [],
+        meta: {
+          base_url: '',
+          requested_url: '',
+          contacted: false,
+          http_status: null,
+          error: 'marketplace_not_configured',
+        },
+      }
+    }
     return this.marketplace.search(query, limit)
   }
 

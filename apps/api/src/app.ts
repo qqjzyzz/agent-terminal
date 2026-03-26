@@ -403,8 +403,13 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     const q = c.req.query('q')?.trim()
     if (!q || q.length < 2) return err(c, 400, 'INVALID_QUERY', 'q must be >= 2 chars')
     const limit = Math.min(Number(c.req.query('limit')) || 10, 10)
-    const results = await skills.searchMarketplace(q, limit)
-    return c.json({ results, query: q, trace_id: c.get('traceId') })
+    const outcome = await skills.searchMarketplace(q, limit)
+    return c.json({
+      results: outcome.results,
+      query: q,
+      marketplace: outcome.meta,
+      trace_id: c.get('traceId'),
+    })
   })
 
   app.get('/api/v1/skills', async (c) => {

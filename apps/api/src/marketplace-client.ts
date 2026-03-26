@@ -13,6 +13,20 @@ export interface MarketplaceSearchResult {
   total_installs: number
 }
 
+/** Whether the API process actually called the marketplace origin, and what happened. */
+export type MarketplaceSearchMeta = {
+  base_url: string
+  requested_url: string
+  contacted: boolean
+  http_status: number | null
+  error: string | null
+}
+
+export type MarketplaceSearchOutcome = {
+  results: MarketplaceSearchResult[]
+  meta: MarketplaceSearchMeta
+}
+
 export interface MarketplaceSkillDetail {
   slug: string
   owner: string
@@ -43,16 +57,46 @@ export class MarketplaceClient {
     return !!this.baseUrl
   }
 
-  async search(query: string, limit = 10): Promise<MarketplaceSearchResult[]> {
-    if (!query.trim() || query.trim().length < 2) return []
+  async search(query: string, limit = 10): Promise<MarketplaceSearchOutcome> {
+    const trimmed = query.trim()
+    if (trimmed.length < 2) {
+      return {
+        results: [],
+        meta: {
+          base_url: this.baseUrl,
+          requested_url: '',
+          contacted: false,
+          http_status: null,
+          error: 'query_too_short',
+        },
+      }
+    }
+
+    const requestedUrl = `${this.baseUrl}/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=${Math.min(limit, 10)}`
+    const metaBase = {
+      base_url: this.baseUrl,
+      requested_url: requestedUrl,
+    } as const
+
     try {
-      const url = `${this.baseUrl}/api/v1/search?q=${encodeURIComponent(query.trim())}&limit=${Math.min(limit, 10)}`
-      const resp = await fetch(url, {
+      const resp = await fetch(requestedUrl, {
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(FETCH_TIMEOUT),
       })
-      if (!resp.ok) return []
-      const json = (await resp.json()) as {
+      if (!resp.ok) {
+        console.error('[marketplace] search HTTP', resp.status, requestedUrl)
+        return {
+          results: [],
+          meta: {
+            ...metaBase,
+            contacted: true,
+            http_status: resp.status,
+            error: `upstream_http_${resp.status}`,
+          },
+        }
+      }
+
+      let json: {
         skills?: Array<{
           slug?: string
           ownerUsername?: string
@@ -63,7 +107,21 @@ export class MarketplaceClient {
           totalInstalls?: number
         }>
       }
-      return (json.skills ?? [])
+      try {
+        json = (await resp.json()) as typeof json
+      } catch {
+        return {
+          results: [],
+          meta: {
+            ...metaBase,
+            contacted: true,
+            http_status: resp.status,
+            error: 'upstream_invalid_json',
+          },
+        }
+      }
+
+      const results = (json.skills ?? [])
         .map((s) => {
           let owner = s.ownerUsername ?? ''
           let slug = s.slug ?? ''
@@ -85,9 +143,28 @@ export class MarketplaceClient {
           }
         })
         .filter((s) => s.slug)
+
+      return {
+        results,
+        meta: {
+          ...metaBase,
+          contacted: true,
+          http_status: resp.status,
+          error: null,
+        },
+      }
     } catch (e) {
-      console.error('[marketplace] search failed:', e instanceof Error ? e.message : e)
-      return []
+      const msg = e instanceof Error ? e.message : String(e)
+      console.error('[marketplace] search failed:', msg, requestedUrl)
+      return {
+        results: [],
+        meta: {
+          ...metaBase,
+          contacted: true,
+          http_status: null,
+          error: msg,
+        },
+      }
     }
   }
 

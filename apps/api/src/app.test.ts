@@ -361,8 +361,13 @@ describe('M1 API', () => {
     const { app } = makeSystem()
     const res = await app.request('/api/v1/skills/marketplace/search?q=ab', { headers: hdr('u1') })
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { results: unknown[] }
+    const body = (await res.json()) as {
+      results: unknown[]
+      marketplace: { error: string | null; contacted: boolean }
+    }
     expect(body.results).toEqual([])
+    expect(body.marketplace.error).toBe('marketplace_not_configured')
+    expect(body.marketplace.contacted).toBe(false)
   })
 
   it('marketplace search returns results when MarketplaceClient is wired', async () => {
@@ -371,24 +376,34 @@ describe('M1 API', () => {
       get enabled() {
         return true
       },
-      search: vi.fn(async () => [
-        {
-          slug: 'demo-skill',
-          owner: 'acme',
-          name: 'Demo',
-          description: 'test',
-          source_repo: 'acme/skills',
-          total_installs: 1,
+      search: vi.fn(async () => ({
+        results: [
+          {
+            slug: 'demo-skill',
+            owner: 'acme',
+            name: 'Demo',
+            description: 'test',
+            source_repo: 'acme/skills',
+            total_installs: 1,
+          },
+        ],
+        meta: {
+          base_url: 'https://hub.test',
+          requested_url: 'https://hub.test/api/v1/search?q=ab&limit=10',
+          contacted: true,
+          http_status: 200,
+          error: null as string | null,
         },
-      ]),
+      })),
     } as unknown as MarketplaceClient
 
     const { app } = makeSystem({ marketplace: fakeMarketplace })
     const res = await app.request('/api/v1/skills/marketplace/search?q=ab', { headers: hdr('u1') })
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { results: { slug: string }[] }
+    const body = (await res.json()) as { results: { slug: string }[]; marketplace: { contacted: boolean } }
     expect(body.results).toHaveLength(1)
     expect(body.results[0].slug).toBe('demo-skill')
+    expect(body.marketplace.contacted).toBe(true)
   })
 
   it('marketplace search rejects q shorter than 2 chars', async () => {
