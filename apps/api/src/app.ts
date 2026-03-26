@@ -3,8 +3,8 @@ import { cors } from 'hono/cors'
 import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
-import { runMockAgentTurn } from './mock-agent.js'
 import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
+import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
   readOpencodeConfig,
   opencodeDeleteSession,
@@ -17,7 +17,13 @@ import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } f
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
 import { resolvePermissionDecision } from './permissions.js'
-import { authTrustJwtSubFromEnv, resolveUserIdFromRequest } from './auth-context.js'
+import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken } from './auth-context.js'
+import { handleAgUiRequest } from './agui-adapter.js'
+import {
+  CopilotRuntime,
+  ExperimentalEmptyAdapter,
+  copilotRuntimeNodeHttpEndpoint,
+} from '@copilotkit/runtime'
 
 export type AppVariables = {
   traceId: string
@@ -26,7 +32,7 @@ export type AppVariables = {
 
 const HEARTBEAT_MS = 15_000
 
-export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry) {
+export function createApp(store: SessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry, sseBridge: OpencodeSseBridge | null = null) {
   const app = new Hono<{ Variables: AppVariables }>()
 
   app.use(
@@ -34,7 +40,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     cors({
       origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
       allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-User-Id'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
       exposeHeaders: ['X-Trace-Id'],
     }),
   )
@@ -47,9 +53,24 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   })
 
   app.use('/*', async (c, next) => {
-    const userId = resolveUserIdFromRequest(c.req.header('Authorization'), c.req.header('X-User-Id'), {
+    // Service-to-service calls via shared secret bypass JWT.
+    const serviceToken = c.req.header('X-Service-Token')
+    if (serviceToken && validateServiceToken(serviceToken)) {
+      const svcUser = c.req.header('X-Service-User') || 'service'
+      c.set('userId', svcUser)
+      await next()
+      return
+    }
+
+    const accessToken = c.req.query('access_token')?.trim()
+    const authorization = c.req.header('Authorization') ?? (accessToken ? `Bearer ${accessToken}` : undefined)
+    const userId = await resolveUserIdFromRequest(authorization, {
       trustJwtSub: authTrustJwtSubFromEnv(),
     })
+    if (!userId) {
+      c.header('X-Trace-Id', c.get('traceId'))
+      return c.json({ code: 'UNAUTHORIZED', message: 'valid bearer jwt required', trace_id: c.get('traceId') }, 401)
+    }
     c.set('userId', userId)
     await next()
   })
@@ -67,42 +88,30 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       /* empty body */
     }
     const cfg = readOpencodeConfig()
-    if (cfg) {
-      try {
-        const created = await opencodeCreateSession(cfg, title?.trim())
-        const session = store.createOcSession(
-          userId,
-          title?.trim() || created.title || '新会话',
-          created.id,
-          created.time?.created,
-        )
-        return c.json(
-          {
-            session_id: session.session_id,
-            sandbox_id: session.sandbox_id,
-            title: session.title,
-            created_at: session.created_at,
-            trace_id: c.get('traceId'),
-            message_source: 'opencode',
-          },
-          201,
-        )
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        return err(c, 502, 'OPENCODE_SESSION_FAILED', msg)
-      }
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
+    try {
+      const created = await opencodeCreateSession(cfg, title?.trim())
+      const session = await store.createOcSession(
+        userId,
+        title?.trim() || created.title || '新会话',
+        created.id,
+        created.time?.created,
+      )
+      return c.json(
+        {
+          session_id: session.session_id,
+          sandbox_id: session.sandbox_id,
+          title: session.title,
+          created_at: session.created_at,
+          trace_id: c.get('traceId'),
+          message_source: 'opencode',
+        },
+        201,
+      )
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'OPENCODE_SESSION_FAILED', msg)
     }
-    const session = store.createSession(userId, title)
-    return c.json(
-      {
-        session_id: session.session_id,
-        sandbox_id: session.sandbox_id,
-        title: session.title,
-        created_at: session.created_at,
-        trace_id: c.get('traceId'),
-      },
-      201,
-    )
   })
 
   app.get('/api/v1/sessions', (c) => {
@@ -182,29 +191,18 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
 
-    if (session.message_source !== 'opencode') {
-      store.appendMessage(id, 'user', content)
-    }
-
-    const oc = opencodeBackendEnabled()
-    const agentInput = oc
-      ? content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
-      : content
+    if (!opencodeBackendEnabled()) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
+    const agentInput = content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
 
     void (async () => {
-      const reply = oc
-        ? await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id)
-        : await runMockAgentTurn(hub, id, content, traceId, session.sandbox_id)
-      if (session.message_source !== 'opencode') {
-        store.appendMessage(id, 'assistant', reply)
-      }
+      const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
       hub.publish(id, {
         event: 'message.done',
         data: {
           session_id: id,
           sandbox_id: session.sandbox_id,
           trace_id: traceId,
-          model_route: oc ? 'opencode' : 'mock',
+          model_route: 'opencode',
           role: 'assistant',
           content: reply,
         },
@@ -262,8 +260,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
   })
 
   app.get('/api/v1/sessions/:id/events', async (c) => {
-    const q = c.req.query('user_id')?.trim()
-    const userId = q || c.get('userId')
+    const userId = c.get('userId')
     const id = c.req.param('id')
     const session = store.getSession(id, userId)
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
@@ -316,22 +313,21 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
   app.get('/api/v1/me/sandbox', async (c) => {
     const userId = c.get('userId')
-    const sandbox_id = store.sandboxForUser(userId)
+    const sandbox_id = await store.sandboxForUser(userId)
     const oc = opencodeBackendEnabled()
     const cfg = readOpencodeConfig()
-    const health = oc && cfg ? await opencodeGlobalHealth(cfg) : null
+    if (!oc || !cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
+    const health = await opencodeGlobalHealth(cfg)
     return c.json({
       sandbox_id,
-      status: oc ? 'opencode' : 'ready',
-      base_url: oc && cfg ? cfg.baseUrl : 'mock://sandbox',
-      opencode_directory: oc && cfg ? cfg.directory : undefined,
+      status: 'opencode',
+      base_url: cfg.baseUrl,
+      opencode_directory: cfg.directory,
       opencode_reachable: health !== null,
       opencode_version: health?.version,
-      note: oc
-        ? health
-          ? 'OpenCode 已连通（/global/health）；请确认模型凭证与会话链路。'
-          : '已配置 OPENCODE_* 但无法访问 /global/health：请检查服务是否启动、地址与 Basic Auth。'
-        : 'M2 mock 沙箱；设置 OPENCODE_BASE_URL 与 OPENCODE_DIRECTORY 可切换真实 OpenCode。',
+      note: health
+        ? 'OpenCode 已连通（/global/health）；请确认模型凭证与会话链路。'
+        : '已配置 OPENCODE_* 但无法访问 /global/health：请检查服务是否启动、地址与 Basic Auth。',
       trace_id: c.get('traceId'),
     })
   })
@@ -343,7 +339,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
   app.get('/api/v1/skills', async (c) => {
     const userId = c.get('userId')
-    const sandbox_id = store.sandboxForUser(userId)
+    const sandbox_id = await store.sandboxForUser(userId)
     const installed = await skills.listInstalled(sandbox_id)
     return c.json({
       sandbox_id,
@@ -356,7 +352,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
   app.post('/api/v1/skills/install', async (c) => {
     const userId = c.get('userId')
-    const sandbox_id = store.sandboxForUser(userId)
+    const sandbox_id = await store.sandboxForUser(userId)
     let body: unknown
     try {
       body = await c.req.json()
@@ -379,7 +375,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
   app.post('/api/v1/skills/sync', async (c) => {
     const userId = c.get('userId')
-    const sandbox_id = store.sandboxForUser(userId)
+    const sandbox_id = await store.sandboxForUser(userId)
     const { count, agents_md } = await skills.sync(sandbox_id)
     return c.json({
       synced: count,
@@ -391,7 +387,7 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
 
   app.delete('/api/v1/skills/:skillId', async (c) => {
     const userId = c.get('userId')
-    const sandbox_id = store.sandboxForUser(userId)
+    const sandbox_id = await store.sandboxForUser(userId)
     const skillId = c.req.param('skillId')
     const { ok, agents_md } = await skills.uninstall(sandbox_id, skillId)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'skill not installed')
@@ -484,6 +480,54 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     const ok = mcp.remove(userId, id)
     if (!ok) return err(c, 404, 'NOT_FOUND', 'mcp server not found')
     return c.body(null, 204)
+  })
+
+  // --- AG-UI Protocol endpoint (standalone, for direct AG-UI clients) ---
+  app.post('/api/v1/agui', async (c) => {
+    const userId = c.get('userId')
+    let input: unknown
+    try {
+      input = await c.req.json()
+    } catch {
+      return err(c, 400, 'INVALID_BODY', 'invalid json')
+    }
+    const body = input as { threadId?: string; runId?: string; messages?: unknown[] }
+    if (!body.threadId || !body.runId || !Array.isArray(body.messages)) {
+      return err(c, 400, 'INVALID_BODY', 'threadId, runId, messages required')
+    }
+
+    c.header('Content-Type', 'text/event-stream')
+    c.header('Cache-Control', 'no-cache')
+    c.header('Connection', 'keep-alive')
+    c.header('X-Accel-Buffering', 'no')
+
+    return streamSSE(c, async (stream) => {
+      await handleAgUiRequest(
+        body as Parameters<typeof handleAgUiRequest>[0],
+        {
+          write: (data: string) => { void stream.write(data) },
+          close: () => { /* stream closes on function return */ },
+        },
+        store,
+        hub,
+        sseBridge,
+        userId,
+      )
+    })
+  })
+
+  // --- CopilotKit Runtime endpoint ---
+  const copilotRuntime = new CopilotRuntime()
+  const copilotHandler = copilotRuntimeNodeHttpEndpoint({
+    runtime: copilotRuntime,
+    serviceAdapter: new ExperimentalEmptyAdapter(),
+    endpoint: '/api/v1/copilotkit',
+  })
+
+  app.all('/api/v1/copilotkit', async (c) => {
+    const response = await copilotHandler(c.req.raw)
+    if (response instanceof Response) return response
+    return c.text('OK')
   })
 
   return app

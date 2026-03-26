@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { CopilotChat } from '@copilotkit/react-ui'
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+const AUTH_MODE = (import.meta.env.VITE_AUTH_MODE?.trim() || 'bearer_env') as 'bearer_env'
+const RAW_ACCESS_TOKEN = import.meta.env.VITE_DEV_ACCESS_TOKEN?.trim() || ''
 const DEV_USER = import.meta.env.VITE_DEV_USER?.trim() || 'dev-user'
-const AUTH_MODE = (import.meta.env.VITE_AUTH_MODE?.trim() || 'x_user') as 'x_user' | 'bearer_mock' | 'bearer_env'
-/** EventSource cannot send Authorization; align with JWT `sub` when using bearer_env + AUTH_DEV_JWT_SUB. */
-const SSE_USER_ID = import.meta.env.VITE_SSE_USER_ID?.trim() || DEV_USER
+
+function makeUnsignedDevJwt(sub: string): string {
+  const header = btoa(JSON.stringify({ alg: 'none', typ: 'JWT' }))
+  const payload = btoa(JSON.stringify({ sub }))
+  const b64url = (s: string) => s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+  return `${b64url(header)}.${b64url(payload)}.x`
+}
+
+const EFFECTIVE_ACCESS_TOKEN = RAW_ACCESS_TOKEN || makeUnsignedDevJwt(DEV_USER)
+const SSE_ACCESS_TOKEN = EFFECTIVE_ACCESS_TOKEN.startsWith('Bearer ')
+  ? EFFECTIVE_ACCESS_TOKEN.slice('Bearer '.length).trim()
+  : EFFECTIVE_ACCESS_TOKEN
 
 function apiUrl(path: string): string {
   const p = path.startsWith('/') ? path : `/${path}`
@@ -22,25 +34,32 @@ type InstalledSkill = {
   last_synced_at: string
   version: string
 }
-type McpRow = { id: string; name: string; url: string; created_at: string }
 type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
 
 function apiHeaders(): HeadersInit {
   const h: Record<string, string> = {
     'X-Request-Id': crypto.randomUUID(),
   }
-  if (AUTH_MODE === 'bearer_mock') {
-    h['Authorization'] = `Bearer mock-${DEV_USER}`
-  } else if (AUTH_MODE === 'bearer_env') {
-    const tok = import.meta.env.VITE_DEV_ACCESS_TOKEN?.trim()
+  if (AUTH_MODE === 'bearer_env') {
+    const tok = EFFECTIVE_ACCESS_TOKEN
     if (tok) h['Authorization'] = tok.startsWith('Bearer ') ? tok : `Bearer ${tok}`
-  } else {
-    h['X-User-Id'] = DEV_USER
   }
   return h
 }
 
+async function parseApiError(r: Response): Promise<string> {
+  try {
+    const j = (await r.json()) as { message?: string; code?: string }
+    return j.message ?? j.code ?? `${r.status} ${r.statusText}`
+  } catch {
+    return `${r.status} ${r.statusText}`
+  }
+}
+
+type ChatMode = 'custom' | 'copilotkit'
+
 export function App() {
+  const [chatMode, setChatMode] = useState<ChatMode>('custom')
   const [sessions, setSessions] = useState<SessionRow[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [messages, setMessages] = useState<MessageRow[]>([])
@@ -52,16 +71,25 @@ export function App() {
   const [installRef, setInstallRef] = useState('')
   const [installed, setInstalled] = useState<InstalledSkill[]>([])
   const [agentsPreview, setAgentsPreview] = useState('')
-  const [mcpName, setMcpName] = useState('')
-  const [mcpUrl, setMcpUrl] = useState('')
-  const [mcpServers, setMcpServers] = useState<McpRow[]>([])
   const [pendingPerm, setPendingPerm] = useState<PendingPerm | null>(null)
   const esRef = useRef<EventSource | null>(null)
+  const sseRetryTimerRef = useRef<number | null>(null)
+  const activeIdRef = useRef<string | null>(null)
+  const sendSeqRef = useRef(0)
+
+  useEffect(() => {
+    activeIdRef.current = activeId
+  }, [activeId])
 
   const refreshSessions = useCallback(async () => {
     const r = await fetch(apiUrl('/api/v1/sessions'), { headers: apiHeaders() })
+    if (!r.ok) {
+      setSessions([])
+      setStatus(`会话列表加载失败: ${await parseApiError(r)}`)
+      return
+    }
     const j = (await r.json()) as { sessions: SessionRow[] }
-    setSessions(j.sessions)
+    setSessions(Array.isArray(j.sessions) ? j.sessions : [])
   }, [])
 
   const loadSession = useCallback(async (id: string): Promise<MessageRow[] | null> => {
@@ -85,23 +113,33 @@ export function App() {
       fetch(apiUrl('/api/v1/skills/catalog'), { headers: apiHeaders() }),
       fetch(apiUrl('/api/v1/skills'), { headers: apiHeaders() }),
     ])
+    if (!c.ok || !s.ok) {
+      setCatalog([])
+      setInstalled([])
+      setAgentsPreview('')
+      const err = !c.ok ? await parseApiError(c) : await parseApiError(s)
+      setStatus(`技能信息加载失败: ${err}`)
+      return
+    }
     const cj = (await c.json()) as { catalog: CatalogRow[] }
     const sj = (await s.json()) as { installed: InstalledSkill[]; agents_md: string }
-    setCatalog(cj.catalog)
-    setInstalled(sj.installed)
-    setAgentsPreview(sj.agents_md.slice(0, 400) + (sj.agents_md.length > 400 ? '…' : ''))
-    setInstallRef((prev) => prev || cj.catalog[0]?.skill_ref || '')
-  }, [])
-
-  const refreshMcp = useCallback(async () => {
-    const r = await fetch(apiUrl('/api/v1/mcp/servers'), { headers: apiHeaders() })
-    const j = (await r.json()) as { servers: McpRow[] }
-    setMcpServers(j.servers)
+    const catalogRows = Array.isArray(cj.catalog) ? cj.catalog : []
+    const installedRows = Array.isArray(sj.installed) ? sj.installed : []
+    const agentsMd = typeof sj.agents_md === 'string' ? sj.agents_md : ''
+    setCatalog(catalogRows)
+    setInstalled(installedRows)
+    setAgentsPreview(agentsMd.slice(0, 400) + (agentsMd.length > 400 ? '…' : ''))
+    setInstallRef((prev) => prev || catalogRows[0]?.skill_ref || '')
   }, [])
 
   useEffect(() => {
     void (async () => {
       const r = await fetch(apiUrl('/api/v1/me/sandbox'), { headers: apiHeaders() })
+      if (!r.ok) {
+        setSandbox('未连通')
+        setStatus(`沙箱状态获取失败: ${await parseApiError(r)}`)
+        return
+      }
       const j = (await r.json()) as {
         sandbox_id: string
         status: string
@@ -116,67 +154,118 @@ export function App() {
     })()
     void refreshSessions()
     void refreshSkills()
-    void refreshMcp()
-  }, [refreshSessions, refreshSkills, refreshMcp])
+  }, [refreshSessions, refreshSkills])
 
   useEffect(() => {
     if (!activeId) return
+    if (sseRetryTimerRef.current !== null) {
+      window.clearTimeout(sseRetryTimerRef.current)
+      sseRetryTimerRef.current = null
+    }
     esRef.current?.close()
     setStreaming('')
-    const url = apiUrl(`/api/v1/sessions/${activeId}/events?user_id=${encodeURIComponent(SSE_USER_ID)}`)
-    const es = new EventSource(url)
-    esRef.current = es
+    let disposed = false
+    let retryAttempt = 0
+    const maxRetries = 6
 
-    es.addEventListener('ready', () => setStatus('SSE 已连接'))
-    es.addEventListener('heartbeat', () => {
-      /* keep-alive; optional: update debug */
-    })
-    es.addEventListener('message.delta', (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as { delta?: string }
-        if (data.delta) setStreaming((s) => s + data.delta)
-      } catch {
-        /* ignore */
+    const scheduleRetry = (reason: string) => {
+      if (disposed) return
+      if (retryAttempt >= maxRetries) {
+        setStatus('SSE 连接失败：后端暂不可用，请稍后重试')
+        return
       }
-    })
-    es.addEventListener('message.done', () => {
-      void loadSession(activeId)
-      setStreaming('')
-    })
-    es.addEventListener('permission.request', (ev) => {
+      const delay = Math.min(5000, 300 * 2 ** retryAttempt)
+      retryAttempt += 1
+      setStatus(`${reason}（${delay}ms 后重试）`)
+      sseRetryTimerRef.current = window.setTimeout(() => {
+        void connectSse()
+      }, delay)
+    }
+
+    const connectSse = async () => {
+      if (disposed) return
       try {
-        const data = JSON.parse((ev as MessageEvent).data) as {
-          request_id: string
-          tool_name: string
-          reason: string
+        const probe = await fetch(apiUrl('/api/v1/sessions'), { headers: apiHeaders() })
+        if (!probe.ok && probe.status >= 500) throw new Error(`probe failed: ${probe.status}`)
+      } catch {
+        scheduleRetry('API 未就绪')
+        return
+      }
+      if (disposed) return
+      if (retryAttempt > 0) {
+        setStatus(`SSE 重连中（第 ${retryAttempt} 次）…`)
+      }
+
+      const qp = SSE_ACCESS_TOKEN ? `?access_token=${encodeURIComponent(SSE_ACCESS_TOKEN)}` : ''
+      const url = apiUrl(`/api/v1/sessions/${activeId}/events${qp}`)
+      const es = new EventSource(url)
+      esRef.current = es
+
+      es.addEventListener('ready', () => {
+        retryAttempt = 0
+        setStatus('SSE 已连接')
+      })
+      es.addEventListener('heartbeat', () => {
+        /* keep-alive; optional: update debug */
+      })
+      es.addEventListener('message.delta', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as { delta?: string }
+          if (data.delta) setStreaming((s) => s + data.delta)
+        } catch {
+          /* ignore */
         }
-        setPendingPerm({
-          request_id: data.request_id,
-          tool_name: data.tool_name,
-          reason: data.reason,
-          session_id: activeId,
-        })
-        setStatus('等待工具权限确认')
-      } catch {
-        /* ignore */
+      })
+      es.addEventListener('message.done', () => {
+        void loadSession(activeId)
+        setStreaming('')
+      })
+      es.addEventListener('permission.request', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            request_id: string
+            tool_name: string
+            reason: string
+          }
+          setPendingPerm({
+            request_id: data.request_id,
+            tool_name: data.tool_name,
+            reason: data.reason,
+            session_id: activeId,
+          })
+          setStatus('等待工具权限确认')
+        } catch {
+          /* ignore */
+        }
+      })
+      es.addEventListener('permission.resolved', () => {
+        setPendingPerm(null)
+        setStatus('权限已处理，继续流式输出…')
+      })
+      es.addEventListener('agent.error', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as { code?: string; message?: string }
+          if (data.code === 'PERMISSION_DENIED') setStatus(data.message ?? '权限拒绝')
+        } catch {
+          /* ignore */
+        }
+      })
+      es.onerror = () => {
+        es.close()
+        if (disposed) return
+        scheduleRetry('SSE 断开')
       }
-    })
-    es.addEventListener('permission.resolved', () => {
-      setPendingPerm(null)
-      setStatus('权限已处理，继续流式输出…')
-    })
-    es.addEventListener('agent.error', (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as { code?: string; message?: string }
-        if (data.code === 'PERMISSION_DENIED') setStatus(data.message ?? '权限拒绝')
-      } catch {
-        /* ignore */
-      }
-    })
-    es.onerror = () => setStatus('SSE 断开，请刷新或重选会话')
+    }
+
+    void connectSse()
 
     return () => {
-      es.close()
+      disposed = true
+      if (sseRetryTimerRef.current !== null) {
+        window.clearTimeout(sseRetryTimerRef.current)
+        sseRetryTimerRef.current = null
+      }
+      esRef.current?.close()
       esRef.current = null
     }
   }, [activeId, loadSession])
@@ -187,7 +276,15 @@ export function App() {
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: `会话 ${new Date().toLocaleTimeString()}` }),
     })
+    if (!r.ok) {
+      setStatus(`创建会话失败: ${await parseApiError(r)}`)
+      return
+    }
     const j = (await r.json()) as { session_id: string }
+    if (!j.session_id) {
+      setStatus('创建会话失败: 响应缺少 session_id')
+      return
+    }
     await refreshSessions()
     setActiveId(j.session_id)
     setMessages([])
@@ -196,8 +293,8 @@ export function App() {
 
   async function selectSession(id: string) {
     setActiveId(id)
-    await loadSession(id)
-    setStatus('已切换会话')
+    const rows = await loadSession(id)
+    if (rows) setStatus('已切换会话')
   }
 
   async function removeSession(id: string) {
@@ -211,13 +308,15 @@ export function App() {
 
   async function send() {
     if (!activeId || !draft.trim()) return
+    const sessionId = activeId
+    const seq = ++sendSeqRef.current
     const text = draft.trim()
     setDraft('')
     setStreaming('')
-    const before = await loadSession(activeId)
+    const before = await loadSession(sessionId)
     const assistantBefore = (before ?? []).filter((m) => m.role === 'assistant').length
 
-    const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/messages`), {
+    const r = await fetch(apiUrl(`/api/v1/sessions/${sessionId}/messages`), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: text }),
@@ -228,20 +327,24 @@ export function App() {
     }
     const j = (await r.json()) as { skill_versions?: Record<string, string> }
     const sv = j.skill_versions && Object.keys(j.skill_versions).length ? JSON.stringify(j.skill_versions) : ''
-    await loadSession(activeId)
+    if (activeIdRef.current === sessionId) {
+      await loadSession(sessionId)
+    }
     setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
 
-    // 不依赖 SSE：Vite 代理可能缓冲 EventSource，导致收不到 message.done 从而永远不刷新列表
-    const deadline = Date.now() + 45_000
-    while (Date.now() < deadline) {
-      await new Promise((res) => setTimeout(res, 450))
-      const msgs = await loadSession(activeId)
-      if (!msgs) break
+    // SSE now delivers real-time deltas from OpenCode's event bus.
+    // Single deferred poll as safety net in case the SSE bridge misses message.done.
+    const safetyPollDelay = 60_000
+    const timer = setTimeout(async () => {
+      if (seq !== sendSeqRef.current) return
+      if (activeIdRef.current !== sessionId) return
+      const msgs = await loadSession(sessionId)
+      if (!msgs) return
       if (msgs.filter((m) => m.role === 'assistant').length > assistantBefore) {
         setStatus(sv ? `已回复；技能版本 ${sv}` : '已回复')
-        break
       }
-    }
+    }, safetyPollDelay)
+    sendSeqRef.current === seq || clearTimeout(timer)
   }
 
   async function installSkill() {
@@ -256,7 +359,7 @@ export function App() {
       return
     }
     await refreshSkills()
-    setStatus('技能已安装（模拟同步到沙箱）')
+    setStatus('技能已安装并同步到沙箱')
   }
 
   async function syncSkills() {
@@ -266,35 +369,13 @@ export function App() {
       return
     }
     await refreshSkills()
-    setStatus('技能已同步（mock 升补丁版本）')
+    setStatus('技能已同步')
   }
 
   async function uninstallSkill(id: string) {
     await fetch(apiUrl(`/api/v1/skills/${id}`), { method: 'DELETE', headers: apiHeaders() })
     await refreshSkills()
     setStatus('已卸载技能')
-  }
-
-  async function addMcp() {
-    if (!mcpName.trim() || !mcpUrl.trim()) return
-    const r = await fetch(apiUrl('/api/v1/mcp/servers'), {
-      method: 'POST',
-      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: mcpName.trim(), url: mcpUrl.trim() }),
-    })
-    if (!r.ok) {
-      setStatus('MCP 登记失败')
-      return
-    }
-    setMcpName('')
-    setMcpUrl('')
-    await refreshMcp()
-    setStatus('MCP 已登记（内存 mock）')
-  }
-
-  async function removeMcp(id: string) {
-    await fetch(apiUrl(`/api/v1/mcp/servers/${id}`), { method: 'DELETE', headers: apiHeaders() })
-    await refreshMcp()
   }
 
   async function resolvePermission(allow: boolean) {
@@ -352,48 +433,70 @@ export function App() {
       <aside style={{ borderRight: '1px solid #2a2f3a', padding: 12, display: 'flex', flexDirection: 'column', gap: 10, overflow: 'auto' }}>
         <strong>Agent Terminal</strong>
         <span style={{ fontSize: 12, opacity: 0.75 }}>沙箱: {sandbox || '…'}</span>
-        <button type="button" onClick={() => void createSession()}>
-          新建会话
-        </button>
-        <button type="button" onClick={() => void refreshSessions()}>
-          刷新列表
-        </button>
-        <ul style={{ listStyle: 'none', padding: 0, margin: 0, overflow: 'auto', maxHeight: 220 }}>
-          {sessions.map((s) => (
-            <li
-              key={s.session_id}
-              style={{
-                marginBottom: 6,
-                padding: 8,
-                borderRadius: 6,
-                background: s.session_id === activeId ? '#1e2433' : 'transparent',
-                border: '1px solid #2a2f3a',
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => void selectSession(s.session_id)}
+        <div style={{ display: 'flex', gap: 4 }}>
+          <button
+            type="button"
+            onClick={() => setChatMode('custom')}
+            style={{ flex: 1, opacity: chatMode === 'custom' ? 1 : 0.5, fontWeight: chatMode === 'custom' ? 700 : 400 }}
+          >
+            自研面板
+          </button>
+          <button
+            type="button"
+            onClick={() => setChatMode('copilotkit')}
+            style={{ flex: 1, opacity: chatMode === 'copilotkit' ? 1 : 0.5, fontWeight: chatMode === 'copilotkit' ? 700 : 400 }}
+          >
+            CopilotChat
+          </button>
+        </div>
+        {chatMode === 'custom' && (
+          <>
+            <button type="button" onClick={() => void createSession()}>
+              新建会话
+            </button>
+            <button type="button" onClick={() => void refreshSessions()}>
+              刷新列表
+            </button>
+          </>
+        )}
+        {chatMode === 'custom' && (
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0, overflow: 'auto', maxHeight: 220 }}>
+            {sessions.map((s) => (
+              <li
+                key={s.session_id}
                 style={{
-                  width: '100%',
-                  textAlign: 'left',
-                  background: 'none',
-                  border: 'none',
-                  color: 'inherit',
-                  cursor: 'pointer',
-                  padding: 0,
+                  marginBottom: 6,
+                  padding: 8,
+                  borderRadius: 6,
+                  background: s.session_id === activeId ? '#1e2433' : 'transparent',
+                  border: '1px solid #2a2f3a',
                 }}
               >
-                {s.title}
-              </button>
-              <button type="button" onClick={() => void removeSession(s.session_id)} style={{ marginTop: 4, fontSize: 12 }}>
-                删除
-              </button>
-            </li>
-          ))}
-        </ul>
+                <button
+                  type="button"
+                  onClick={() => void selectSession(s.session_id)}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    background: 'none',
+                    border: 'none',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    padding: 0,
+                  }}
+                >
+                  {s.title}
+                </button>
+                <button type="button" onClick={() => void removeSession(s.session_id)} style={{ marginTop: 4, fontSize: 12 }}>
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
 
         <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
-        <strong style={{ fontSize: 13 }}>技能（M2 mock）</strong>
+        <strong style={{ fontSize: 13 }}>技能</strong>
         <div style={panelStyle}>
           <label>
             目录
@@ -435,79 +538,61 @@ export function App() {
           )}
         </div>
 
-        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
-        <strong style={{ fontSize: 13 }}>MCP 登记</strong>
-        <div style={panelStyle}>
-          <input
-            placeholder="名称"
-            value={mcpName}
-            onChange={(e) => setMcpName(e.target.value)}
-            style={{ padding: 6, borderRadius: 4, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
-          />
-          <input
-            placeholder="URL"
-            value={mcpUrl}
-            onChange={(e) => setMcpUrl(e.target.value)}
-            style={{ padding: 6, borderRadius: 4, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
-          />
-          <button type="button" onClick={() => void addMcp()}>
-            添加
-          </button>
-          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-            {mcpServers.map((s) => (
-              <li key={s.id} style={{ marginBottom: 4 }}>
-                <div>{s.name}</div>
-                <div style={{ fontSize: 10, opacity: 0.7 }}>{s.url}</div>
-                <button type="button" style={{ fontSize: 11 }} onClick={() => void removeMcp(s.id)}>
-                  删除
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
       </aside>
       <main style={{ display: 'flex', flexDirection: 'column', padding: 16, gap: 12 }}>
         <header style={{ fontSize: 14, opacity: 0.85 }}>{status}</header>
-        <p style={{ fontSize: 12, opacity: 0.7, margin: 0 }}>
-          在消息中加入 <code>[perm]</code> 可触发权限确认弹窗（mock <code>permission.request</code> → POST <code>/permissions/resolve</code>）。
-        </p>
-        <div
-          style={{
-            flex: 1,
-            overflow: 'auto',
-            border: '1px solid #2a2f3a',
-            borderRadius: 8,
-            padding: 12,
-            background: '#141821',
-          }}
-        >
-          {!activeId && <p>请选择或创建会话。后端为 M2 mock，技能源为本地 fixtures，可换 <code>SKILLS_LOCAL_CATALOG</code>。</p>}
-          {messages.map((m) => (
-            <div key={m.message_id} style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 12, opacity: 0.6 }}>{m.role}</div>
-              <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+
+        {chatMode === 'copilotkit' ? (
+          <div style={{ flex: 1, overflow: 'hidden', borderRadius: 8, border: '1px solid #2a2f3a' }}>
+            <CopilotChat
+              labels={{
+                title: 'Agent Terminal',
+                initial: '你好！我是 Agent Terminal 助手。有什么可以帮你的吗？',
+              }}
+              className="copilotkit-chat-panel"
+            />
+          </div>
+        ) : (
+          <>
+            <div
+              style={{
+                flex: 1,
+                overflow: 'auto',
+                border: '1px solid #2a2f3a',
+                borderRadius: 8,
+                padding: 12,
+                background: '#141821',
+              }}
+            >
+              {!activeId && <p>请选择或创建会话。当前链路为 OpenCode + 内网受控技能源。</p>}
+              {messages.map((m) => (
+                <div key={m.message_id} style={{ marginBottom: 12 }}>
+                  <div style={{ fontSize: 12, opacity: 0.6 }}>{m.role}</div>
+                  <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                </div>
+              ))}
+              {streaming && (
+                <div style={{ marginTop: 8, borderTop: '1px dashed #2a2f3a', paddingTop: 8 }}>
+                  <div style={{ fontSize: 12, opacity: 0.6 }}>assistant (streaming)</div>
+                  <div style={{ whiteSpace: 'pre-wrap' }}>{streaming}</div>
+                </div>
+              )}
             </div>
-          ))}
-          {streaming && (
-            <div style={{ marginTop: 8, borderTop: '1px dashed #2a2f3a', paddingTop: 8 }}>
-              <div style={{ fontSize: 12, opacity: 0.6 }}>assistant (streaming)</div>
-              <div style={{ whiteSpace: 'pre-wrap' }}>{streaming}</div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                style={{ flex: 1, padding: '10px 12px', borderRadius: 6, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
+                placeholder={activeId ? '输入消息…' : '先选择会话'}
+                value={draft}
+                disabled={!activeId}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), void send())}
+              />
+              <button type="button" disabled={!activeId} onClick={() => void send()}>
+                发送
+              </button>
             </div>
-          )}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <input
-            style={{ flex: 1, padding: '10px 12px', borderRadius: 6, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
-            placeholder={activeId ? '输入消息…' : '先选择会话'}
-            value={draft}
-            disabled={!activeId}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), void send())}
-          />
-          <button type="button" disabled={!activeId} onClick={() => void send()}>
-            发送
-          </button>
-        </div>
+          </>
+        )}
       </main>
     </div>
   )

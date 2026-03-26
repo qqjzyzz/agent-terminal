@@ -1,9 +1,42 @@
 /**
- * Resolve `user_id` for M1: mock bearer, optional unverified JWT `sub` (dev only), or `X-User-Id`.
- * Production must validate JWT at the gateway or replace this with verified claims.
+ * JWT authentication with real signature verification (RS256 / ES256).
+ *
+ * Modes:
+ *   1. Production: verify via JWKS_URL or JWT_PUBLIC_KEY (PEM).
+ *   2. Dev/staging: AUTH_DEV_JWT_SUB=true → decode `sub` without verification.
+ *
+ * Service-to-service: INTERNAL_SERVICE_TOKEN shared secret for Hono ↔ sandbox calls.
  */
 
-function decodeJwtSub(token: string): string | null {
+import { createRemoteJWKSet, jwtVerify, importSPKI, type JWTPayload } from 'jose'
+import type { KeyObject } from 'node:crypto'
+
+let _jwks: ReturnType<typeof createRemoteJWKSet> | null = null
+let _staticKey: KeyObject | CryptoKey | null = null
+let _keyInitPromise: Promise<void> | null = null
+
+async function ensureKeys(): Promise<void> {
+  if (_jwks || _staticKey) return
+  if (_keyInitPromise) return _keyInitPromise
+
+  _keyInitPromise = (async () => {
+    const jwksUrl = process.env.JWKS_URL?.trim()
+    const pem = process.env.JWT_PUBLIC_KEY?.trim()
+
+    if (jwksUrl) {
+      _jwks = createRemoteJWKSet(new URL(jwksUrl))
+      return
+    }
+    if (pem) {
+      const alg = process.env.JWT_ALG?.trim() || 'RS256'
+      _staticKey = await importSPKI(pem, alg)
+      return
+    }
+  })()
+  return _keyInitPromise
+}
+
+function decodeJwtSubUnsafe(token: string): string | null {
   const parts = token.split('.')
   if (parts.length < 2) return null
   try {
@@ -17,31 +50,70 @@ function decodeJwtSub(token: string): string | null {
   }
 }
 
-export function resolveUserIdFromRequest(
-  authorization: string | undefined,
-  xUserId: string | undefined,
-  opts: { trustJwtSub: boolean },
-): string {
-  const headerUser = xUserId?.trim() || undefined
+async function verifyJwt(token: string): Promise<JWTPayload | null> {
+  await ensureKeys()
 
-  if (authorization?.startsWith('Bearer mock-')) {
-    const id = authorization.slice('Bearer mock-'.length).trim()
-    return id || 'anonymous'
-  }
+  const expectedIssuer = process.env.JWT_ISSUER?.trim() || undefined
+  const expectedAudience = process.env.JWT_AUDIENCE?.trim() || undefined
 
-  if (authorization?.startsWith('Bearer ') && opts.trustJwtSub) {
-    const token = authorization.slice('Bearer '.length).trim()
-    if (token && !token.startsWith('mock-')) {
-      const sub = decodeJwtSub(token)
-      if (sub) return sub
+  try {
+    if (_jwks) {
+      const { payload } = await jwtVerify(token, _jwks, {
+        issuer: expectedIssuer,
+        audience: expectedAudience,
+      })
+      return payload
     }
+    if (_staticKey) {
+      const { payload } = await jwtVerify(token, _staticKey, {
+        issuer: expectedIssuer,
+        audience: expectedAudience,
+      })
+      return payload
+    }
+  } catch {
+    return null
   }
-
-  if (headerUser) return headerUser
-
-  return 'anonymous'
+  return null
 }
 
 export function authTrustJwtSubFromEnv(): boolean {
   return process.env.AUTH_DEV_JWT_SUB === '1' || process.env.AUTH_DEV_JWT_SUB === 'true'
+}
+
+function hasVerificationKeys(): boolean {
+  return !!(process.env.JWKS_URL?.trim() || process.env.JWT_PUBLIC_KEY?.trim())
+}
+
+export async function resolveUserIdFromRequest(
+  authorization: string | undefined,
+  opts: { trustJwtSub: boolean },
+): Promise<string | null> {
+  if (!authorization?.startsWith('Bearer ')) return null
+
+  const token = authorization.slice('Bearer '.length).trim()
+  if (!token) return null
+
+  if (hasVerificationKeys()) {
+    const payload = await verifyJwt(token)
+    if (!payload) return null
+    const sub = typeof payload.sub === 'string' ? payload.sub.trim() : null
+    return sub || null
+  }
+
+  if (opts.trustJwtSub) {
+    return decodeJwtSubUnsafe(token)
+  }
+
+  return null
+}
+
+/**
+ * Validate an internal service-to-service token.
+ * Hono ↔ sandbox calls use a shared secret (INTERNAL_SERVICE_TOKEN).
+ */
+export function validateServiceToken(token: string | undefined): boolean {
+  const expected = process.env.INTERNAL_SERVICE_TOKEN?.trim()
+  if (!expected) return false
+  return token === expected
 }

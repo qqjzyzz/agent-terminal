@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { loadSessionMeta, saveSessionMeta } from './session-persist.js'
+import type { SandboxManager } from './sandbox-binding.js'
 
 export type MessageRole = 'user' | 'assistant'
 
@@ -30,9 +31,14 @@ export interface Session {
 export class SessionStore {
   private sessions = new Map<string, Session>()
   private messages = new Map<string, Message[]>()
-  private userSandbox = new Map<string, string>()
+  private sandboxManager: SandboxManager | null = null
 
   constructor(private persistPath?: string) {}
+
+  /** Inject sandbox manager for real user-sandbox binding. */
+  setSandboxManager(mgr: SandboxManager): void {
+    this.sandboxManager = mgr
+  }
 
   async hydrate(): Promise<void> {
     if (!this.persistPath) return
@@ -48,18 +54,18 @@ export class SessionStore {
     await saveSessionMeta(this.persistPath, this.sessions.values())
   }
 
-  sandboxForUser(userId: string): string {
-    let id = this.userSandbox.get(userId)
-    if (!id) {
-      id = `sandbox-${userId}`
-      this.userSandbox.set(userId, id)
+  /** Resolve sandbox for user via SandboxManager (real binding) or fallback. */
+  async sandboxForUser(userId: string): Promise<string> {
+    if (this.sandboxManager) {
+      const binding = await this.sandboxManager.sandboxForUser(userId)
+      return binding.sandbox_id
     }
-    return id
+    return `sandbox-${userId}`
   }
 
   /** Mock agent: random id, messages in memory. */
-  createSession(userId: string, title?: string): Session {
-    const sandbox_id = this.sandboxForUser(userId)
+  async createSession(userId: string, title?: string): Promise<Session> {
+    const sandbox_id = await this.sandboxForUser(userId)
     const session: Session = {
       session_id: randomUUID(),
       user_id: userId,
@@ -76,8 +82,8 @@ export class SessionStore {
   }
 
   /** OpenCode: session_id is OpenCode session id; history in OpenCode DB. */
-  createOcSession(userId: string, title: string, opencodeId: string, createdMs?: number): Session {
-    const sandbox_id = this.sandboxForUser(userId)
+  async createOcSession(userId: string, title: string, opencodeId: string, createdMs?: number): Promise<Session> {
+    const sandbox_id = await this.sandboxForUser(userId)
     const session: Session = {
       session_id: opencodeId,
       user_id: userId,

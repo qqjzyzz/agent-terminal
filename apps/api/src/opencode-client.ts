@@ -13,8 +13,9 @@ export function readOpencodeConfig(): OpencodeClientConfig | null {
   const baseUrl = process.env.OPENCODE_BASE_URL?.trim()
   const directory = process.env.OPENCODE_DIRECTORY?.trim()
   if (!baseUrl || !directory) return null
-  const user = process.env.OPENCODE_SERVER_USERNAME?.trim()
-  const pass = process.env.OPENCODE_SERVER_PASSWORD?.trim()
+  // Keep backward compatibility with older env names in local setups.
+  const user = process.env.OPENCODE_SERVER_USERNAME?.trim() || process.env.OPENCODE_BASIC_USER?.trim()
+  const pass = process.env.OPENCODE_SERVER_PASSWORD?.trim() || process.env.OPENCODE_BASIC_PASS?.trim()
   const auth = user && pass !== undefined ? { user, pass } : undefined
   return { baseUrl: baseUrl.replace(/\/$/, ''), directory, auth }
 }
@@ -40,13 +41,19 @@ export async function opencodePostEmpty(cfg: OpencodeClientConfig, pathname: str
   if (!res.ok) throw new Error(`opencode POST ${pathname} ${res.status}: ${text.slice(0, 400)}`)
 }
 
-export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: string): Promise<{ id: string }> {
+export async function opencodeCreateSession(cfg: OpencodeClientConfig, title?: string): Promise<{ id: string; title?: string; time?: { created: number } }> {
   const body = title ? JSON.stringify({ title }) : '{}'
-  const res = await fetch(`${cfg.baseUrl}/session`, {
-    method: 'POST',
-    headers: headers(cfg),
-    body,
-  })
+  let res: Response
+  try {
+    res = await fetch(`${cfg.baseUrl}/session`, {
+      method: 'POST',
+      headers: headers(cfg),
+      body,
+    })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    throw new Error(`opencode unreachable at ${cfg.baseUrl}: ${msg}`)
+  }
   const text = await res.text()
   if (!res.ok) {
     throw new Error(`opencode session create ${res.status}: ${text.slice(0, 500)}`)

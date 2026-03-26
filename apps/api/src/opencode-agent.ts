@@ -1,17 +1,12 @@
 import type { SessionSseHub } from './hub.js'
 import type { SessionStore } from './store.js'
+import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
   opencodeCreateSession,
-  opencodeListPendingPermissions,
   opencodeSendMessage,
   readOpencodeConfig,
   type OpencodeClientConfig,
-  type OpencodePermissionPending,
 } from './opencode-client.js'
-import { permissionTimeoutMs } from './permissions.js'
-
-const CHUNK = 32
-const CHUNK_MS = 12
 
 function auditBase(sessionId: string, sandboxId: string, traceId: string) {
   return {
@@ -28,7 +23,6 @@ export function opencodeBackendEnabled(): boolean {
 
 const ocLocks = new Map<string, Promise<string>>()
 
-/** Resolves OpenCode session id (legacy sessions may create lazily). */
 async function resolveOcSessionId(
   cfg: OpencodeClientConfig,
   store: SessionStore,
@@ -57,13 +51,6 @@ async function resolveOcSessionId(
   return p
 }
 
-function permissionReason(p: OpencodePermissionPending): string {
-  const d = p.metadata?.description
-  if (typeof d === 'string' && d.trim()) return d.trim().slice(0, 500)
-  const head = p.patterns.slice(0, 4).join(', ')
-  return `OpenCode 请求工具权限：${p.permission}${head ? `（${head}）` : ''}`
-}
-
 function extractAssistantText(body: unknown): string {
   if (!body || typeof body !== 'object') return ''
   const o = body as { parts?: unknown[] }
@@ -84,50 +71,12 @@ function extractAssistantText(body: unknown): string {
   return chunks.join('')
 }
 
-function emitToolParts(
-  hub: SessionSseHub,
-  terminalSessionId: string,
-  base: ReturnType<typeof auditBase>,
-  body: unknown,
-): void {
-  if (!body || typeof body !== 'object') return
-  const o = body as { parts?: unknown[] }
-  if (!Array.isArray(o.parts)) return
-  for (const raw of o.parts) {
-    if (!raw || typeof raw !== 'object') continue
-    const p = raw as { type?: string; tool?: string; state?: { status?: string } }
-    if (p.type !== 'tool' || typeof p.tool !== 'string') continue
-    hub.publish(terminalSessionId, {
-      event: 'tool.start',
-      data: { ...base, tool_name: p.tool, args: {} },
-    })
-    const ok = p.state?.status !== 'error'
-    hub.publish(terminalSessionId, {
-      event: 'tool.end',
-      data: { ...base, tool_name: p.tool, ok },
-    })
-  }
-}
-
-async function streamTextToHub(
-  hub: SessionSseHub,
-  terminalSessionId: string,
-  base: ReturnType<typeof auditBase>,
-  reply: string,
-): Promise<void> {
-  for (let i = 0; i < reply.length; i += CHUNK) {
-    const delta = reply.slice(i, i + CHUNK)
-    hub.publish(terminalSessionId, {
-      event: 'message.delta',
-      data: { ...base, role: 'assistant', delta },
-    })
-    await new Promise((r) => setTimeout(r, CHUNK_MS))
-  }
-}
-
 /**
- * Calls OpenCode POST /session/:id/message (blocking until the turn completes), then
- * replays assistant text as SSE deltas for the existing web client.
+ * Calls OpenCode message endpoint. Real-time streaming is handled by
+ * OpencodeSseBridge subscribing to `GET /event` — no more fake chunking.
+ *
+ * The blocking POST still returns the final message body which we use as
+ * a fallback and for the return value.
  */
 export async function runOpencodeAgentTurn(
   hub: SessionSseHub,
@@ -137,6 +86,7 @@ export async function runOpencodeAgentTurn(
   userText: string,
   traceId: string,
   sandboxId: string,
+  sseBridge: OpencodeSseBridge | null,
 ): Promise<string> {
   const cfg = readOpencodeConfig()
   if (!cfg) throw new Error('opencode config missing')
@@ -151,45 +101,25 @@ export async function runOpencodeAgentTurn(
   })
 
   let reply = ''
+  let ocId: string | undefined
   try {
-    const ocId = await resolveOcSessionId(cfg, store, terminalSessionId, userId, session.title)
+    ocId = await resolveOcSessionId(cfg, store, terminalSessionId, userId, session.title)
 
-    const seen = new Set<string>()
-    const timeoutMs = permissionTimeoutMs()
-    let timer: ReturnType<typeof setInterval> | null = null
-    const tick = async () => {
-      try {
-        const list = await opencodeListPendingPermissions(cfg)
-        for (const p of list) {
-          if (p.sessionID !== ocId) continue
-          if (seen.has(p.id)) continue
-          seen.add(p.id)
-          hub.publish(terminalSessionId, {
-            event: 'permission.request',
-            data: {
-              ...base,
-              request_id: p.id,
-              tool_name: p.permission,
-              reason: permissionReason(p),
-              timeout_ms: timeoutMs,
-            },
-          })
-        }
-      } catch {
-        /* transient list failures */
-      }
-    }
-    timer = setInterval(() => void tick(), 400)
-    void tick()
+    // Register session mapping so the SSE bridge routes events to our hub.
+    sseBridge?.trackSession(ocId, { terminalSessionId, sandboxId, traceId })
 
     let body: unknown
     try {
       body = await opencodeSendMessage(cfg, ocId, userText)
     } finally {
-      if (timer) clearInterval(timer)
+      // Untrack after the blocking call completes — the bridge has already
+      // forwarded all real-time deltas by this point.
+      // Delay untrack slightly to catch any trailing events.
+      if (ocId) {
+        setTimeout(() => sseBridge?.untrackSession(ocId!), 2_000)
+      }
     }
 
-    emitToolParts(hub, terminalSessionId, base, body)
     reply = extractAssistantText(body)
     if (!reply.trim()) {
       reply = '[OpenCode] 本轮无文本回复（可能仅含工具调用或非文本部件）。'
@@ -204,6 +134,7 @@ export async function runOpencodeAgentTurn(
       event: 'tool.end',
       data: { ...base, tool_name: 'opencode_prompt', ok: false },
     })
+    if (ocId) sseBridge?.untrackSession(ocId)
     return msg
   }
 
@@ -211,6 +142,5 @@ export async function runOpencodeAgentTurn(
     event: 'tool.end',
     data: { ...base, tool_name: 'opencode_prompt', ok: true },
   })
-  await streamTextToHub(hub, terminalSessionId, base, reply)
   return reply
 }
