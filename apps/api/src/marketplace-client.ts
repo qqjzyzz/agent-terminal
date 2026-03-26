@@ -42,6 +42,26 @@ export interface MarketplaceSkillDetail {
 }
 
 /**
+ * Client-side relevance scoring: the Hub API doesn't guarantee relevance-ordered
+ * results, so we rank by how closely the skill matches the query.
+ */
+function relevanceScore(skill: MarketplaceSearchResult, queryLower: string): number {
+  const slugLower = skill.slug.toLowerCase()
+  const nameLower = skill.name.toLowerCase()
+  const descLower = skill.description.toLowerCase()
+  let score = 0
+
+  if (slugLower === queryLower || nameLower === queryLower) score += 100
+  else if (slugLower.includes(queryLower) || nameLower.includes(queryLower)) score += 50
+
+  const descPos = descLower.indexOf(queryLower)
+  if (descPos !== -1) score += descPos < 80 ? 20 : 10
+
+  score += Math.min(skill.total_installs, 30)
+  return score
+}
+
+/**
  * HTTP client for the external AI Marketplace (Agent Skills Hub).
  * Maps to the "AI Marketplace" box in the architecture diagram (External Services layer).
  * In production, swap `baseUrl` to the internal Git-backed marketplace.
@@ -121,6 +141,7 @@ export class MarketplaceClient {
         }
       }
 
+      const queryLower = trimmed.toLowerCase()
       const results = (json.skills ?? [])
         .map((s) => {
           let owner = s.ownerUsername ?? ''
@@ -143,6 +164,7 @@ export class MarketplaceClient {
           }
         })
         .filter((s) => s.slug)
+        .sort((a, b) => relevanceScore(b, queryLower) - relevanceScore(a, queryLower))
 
       return {
         results,

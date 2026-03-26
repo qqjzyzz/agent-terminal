@@ -22,6 +22,9 @@ type MarketplaceResult = {
   total_installs: number
 }
 type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
+type MessageDoneEvent = { role?: string; content?: string; session_id?: string; trace_id?: string }
+
+const MESSAGE_WINDOW_STEP = 120
 
 async function parseApiError(r: Response): Promise<string> {
   try {
@@ -39,6 +42,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionRow[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [messages, setMessages] = useState<MessageRow[]>([])
+  const [visibleMsgCount, setVisibleMsgCount] = useState(MESSAGE_WINDOW_STEP)
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState('')
   const [aborting, setAborting] = useState(false)
@@ -52,13 +56,16 @@ export function App() {
   const esRef = useRef<EventSource | null>(null)
   const sseRetryTimerRef = useRef<number | null>(null)
   const activeIdRef = useRef<string | null>(null)
-  const sendSeqRef = useRef(0)
 
   // Marketplace state
   const [mktQuery, setMktQuery] = useState('')
   const [mktResults, setMktResults] = useState<MarketplaceResult[]>([])
   const [mktSearching, setMktSearching] = useState(false)
   const [mktInstalling, setMktInstalling] = useState<string | null>(null)
+
+  const appendMessage = useCallback((row: MessageRow) => {
+    setMessages((prev) => [...prev, row])
+  }, [])
 
   useEffect(() => {
     activeIdRef.current = activeId
@@ -88,6 +95,7 @@ export function App() {
     }
     const j = (await r.json()) as { messages: MessageRow[] }
     setMessages(j.messages)
+    setVisibleMsgCount(MESSAGE_WINDOW_STEP)
     return j.messages
   }, [])
 
@@ -199,8 +207,32 @@ export function App() {
           /* ignore */
         }
       })
-      es.addEventListener('message.done', () => {
-        void loadSession(activeId)
+      es.addEventListener('message.done', (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as MessageDoneEvent
+          if (data.session_id && data.session_id !== activeIdRef.current) return
+          if (data.content) {
+            const now = new Date().toISOString()
+            const messageId = data.trace_id ? `asst-${data.trace_id}` : `asst-${crypto.randomUUID()}`
+            setMessages((prev) => {
+              if (prev.some((m) => m.message_id === messageId)) return prev
+              return [
+                ...prev,
+                {
+                  message_id: messageId,
+                  role: data.role || 'assistant',
+                  content: data.content,
+                  created_at: now,
+                },
+              ]
+            })
+          } else {
+            setStatus('回复完成，但内容为空')
+          }
+        } catch {
+          // Fallback to full reload only if payload is malformed.
+          void loadSession(activeId)
+        }
         setStreaming('')
       })
       es.addEventListener('permission.request', (ev) => {
@@ -254,24 +286,29 @@ export function App() {
   }, [activeId, loadSession])
 
   async function createSession() {
-    const r = await fetch(apiUrl('/api/v1/sessions'), {
-      method: 'POST',
-      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: `会话 ${new Date().toLocaleTimeString()}` }),
-    })
-    if (!r.ok) {
-      setStatus(`创建会话失败: ${await parseApiError(r)}`)
-      return
+    try {
+      const r = await fetch(apiUrl('/api/v1/sessions'), {
+        method: 'POST',
+        headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `会话 ${new Date().toLocaleTimeString()}` }),
+      })
+      if (!r.ok) {
+        setStatus(`创建会话失败: ${await parseApiError(r)}`)
+        return
+      }
+      const j = (await r.json()) as { session_id: string }
+      if (!j.session_id) {
+        setStatus('创建会话失败: 响应缺少 session_id')
+        return
+      }
+      await refreshSessions()
+      setActiveId(j.session_id)
+      setMessages([])
+      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
+      setStatus('已创建会话')
+    } catch {
+      setStatus('创建会话失败: 网络错误')
     }
-    const j = (await r.json()) as { session_id: string }
-    if (!j.session_id) {
-      setStatus('创建会话失败: 响应缺少 session_id')
-      return
-    }
-    await refreshSessions()
-    setActiveId(j.session_id)
-    setMessages([])
-    setStatus('已创建会话')
   }
 
   async function selectSession(id: string) {
@@ -285,6 +322,7 @@ export function App() {
     if (activeId === id) {
       setActiveId(null)
       setMessages([])
+      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
     }
     await refreshSessions()
   }
@@ -292,40 +330,35 @@ export function App() {
   async function send() {
     if (!activeId || !draft.trim()) return
     const sessionId = activeId
-    const seq = ++sendSeqRef.current
     const text = draft.trim()
     setDraft('')
     setStreaming('')
-    const before = await loadSession(sessionId)
-    const assistantBefore = (before ?? []).filter((m) => m.role === 'assistant').length
-
-    const r = await fetch(apiUrl(`/api/v1/sessions/${sessionId}/messages`), {
-      method: 'POST',
-      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: text }),
+    const now = new Date().toISOString()
+    appendMessage({
+      message_id: `user-${crypto.randomUUID()}`,
+      role: 'user',
+      content: text,
+      created_at: now,
     })
-    if (!r.ok) {
-      setStatus('发送失败')
-      return
-    }
-    const j = (await r.json()) as { skill_versions?: Record<string, string> }
-    const sv = j.skill_versions && Object.keys(j.skill_versions).length ? JSON.stringify(j.skill_versions) : ''
-    if (activeIdRef.current === sessionId) {
+
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${sessionId}/messages`), {
+        method: 'POST',
+        headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text }),
+      })
+      if (!r.ok) {
+        setStatus(`发送失败: ${await parseApiError(r)}`)
+        await loadSession(sessionId)
+        return
+      }
+      const j = (await r.json()) as { skill_versions?: Record<string, string> }
+      const sv = j.skill_versions && Object.keys(j.skill_versions).length ? JSON.stringify(j.skill_versions) : ''
+      setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
+    } catch {
+      setStatus('发送失败: 网络错误')
       await loadSession(sessionId)
     }
-    setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
-
-    const safetyPollDelay = 60_000
-    const timer = setTimeout(async () => {
-      if (seq !== sendSeqRef.current) return
-      if (activeIdRef.current !== sessionId) return
-      const msgs = await loadSession(sessionId)
-      if (!msgs) return
-      if (msgs.filter((m) => m.role === 'assistant').length > assistantBefore) {
-        setStatus(sv ? `已回复；技能版本 ${sv}` : '已回复')
-      }
-    }, safetyPollDelay)
-    sendSeqRef.current === seq || clearTimeout(timer)
   }
 
   async function abortGeneration() {
@@ -429,6 +462,7 @@ export function App() {
         return
       }
       await refreshSkills()
+      setMktResults([])
       setStatus(`已从 Marketplace 安装 ${skill.name}`)
     } finally {
       setMktInstalling(null)
@@ -463,6 +497,9 @@ export function App() {
   }
 
   const isInstalled = (slug: string) => installed.some((s) => s.source_ref === slug || s.skill_id === slug)
+
+  const visibleMessages = messages.slice(-visibleMsgCount)
+  const hasOlderMessages = messages.length > visibleMessages.length
 
   return (
     <div className="at-app">
@@ -651,7 +688,16 @@ export function App() {
           <>
             <div className="at-thread">
               {!activeId && <p className="at-thread__empty">请选择或创建会话。当前链路为 OpenCode + 内网受控技能源。</p>}
-              {messages.map((m) => (
+              {hasOlderMessages && (
+                <button
+                  type="button"
+                  className="at-btn at-btn--sm"
+                  onClick={() => setVisibleMsgCount((v) => v + MESSAGE_WINDOW_STEP)}
+                >
+                  加载更早消息（剩余 {messages.length - visibleMessages.length}）
+                </button>
+              )}
+              {visibleMessages.map((m) => (
                 <div key={m.message_id} className="at-msg">
                   <div className="at-msg__role">{m.role}</div>
                   <div className="at-msg__body">{m.content}</div>
