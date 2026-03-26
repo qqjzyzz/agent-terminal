@@ -34,6 +34,14 @@ type InstalledSkill = {
   last_synced_at: string
   version: string
 }
+type MarketplaceResult = {
+  slug: string
+  owner: string
+  name: string
+  description: string
+  source_repo: string
+  total_installs: number
+}
 type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
 
 function apiHeaders(): HeadersInit {
@@ -76,6 +84,12 @@ export function App() {
   const sseRetryTimerRef = useRef<number | null>(null)
   const activeIdRef = useRef<string | null>(null)
   const sendSeqRef = useRef(0)
+
+  // Marketplace state
+  const [mktQuery, setMktQuery] = useState('')
+  const [mktResults, setMktResults] = useState<MarketplaceResult[]>([])
+  const [mktSearching, setMktSearching] = useState(false)
+  const [mktInstalling, setMktInstalling] = useState<string | null>(null)
 
   useEffect(() => {
     activeIdRef.current = activeId
@@ -206,7 +220,7 @@ export function App() {
         setStatus('SSE 已连接')
       })
       es.addEventListener('heartbeat', () => {
-        /* keep-alive; optional: update debug */
+        /* keep-alive */
       })
       es.addEventListener('message.delta', (ev) => {
         try {
@@ -332,8 +346,6 @@ export function App() {
     }
     setStatus(sv ? `已提交；当前技能版本 ${sv}` : '已提交，等待流式回复…')
 
-    // SSE now delivers real-time deltas from OpenCode's event bus.
-    // Single deferred poll as safety net in case the SSE bridge misses message.done.
     const safetyPollDelay = 60_000
     const timer = setTimeout(async () => {
       if (seq !== sendSeqRef.current) return
@@ -347,12 +359,12 @@ export function App() {
     sendSeqRef.current === seq || clearTimeout(timer)
   }
 
-  async function installSkill() {
+  async function installLocalSkill() {
     if (!installRef.trim()) return
     const r = await fetch(apiUrl('/api/v1/skills/install'), {
       method: 'POST',
       headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ skill_ref: installRef.trim() }),
+      body: JSON.stringify({ skill_ref: installRef.trim(), source: 'local' }),
     })
     if (!r.ok) {
       setStatus('技能安装失败')
@@ -360,6 +372,52 @@ export function App() {
     }
     await refreshSkills()
     setStatus('技能已安装并同步到沙箱')
+  }
+
+  async function searchMarketplace() {
+    if (!mktQuery.trim() || mktQuery.trim().length < 2) return
+    setMktSearching(true)
+    setMktResults([])
+    try {
+      const r = await fetch(apiUrl(`/api/v1/skills/marketplace/search?q=${encodeURIComponent(mktQuery.trim())}`), {
+        headers: apiHeaders(),
+      })
+      if (!r.ok) {
+        setStatus(`搜索失败: ${await parseApiError(r)}`)
+        return
+      }
+      const j = (await r.json()) as { results: MarketplaceResult[] }
+      setMktResults(Array.isArray(j.results) ? j.results : [])
+      if (!j.results?.length) setStatus('未找到匹配的技能')
+    } catch {
+      setStatus('搜索请求失败')
+    } finally {
+      setMktSearching(false)
+    }
+  }
+
+  async function installMarketplaceSkill(skill: MarketplaceResult) {
+    setMktInstalling(skill.slug)
+    try {
+      const r = await fetch(apiUrl('/api/v1/skills/install'), {
+        method: 'POST',
+        headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          skill_ref: skill.slug,
+          source: 'marketplace',
+          owner: skill.owner,
+          source_repo: skill.source_repo,
+        }),
+      })
+      if (!r.ok) {
+        setStatus(`安装 ${skill.name} 失败: ${await parseApiError(r)}`)
+        return
+      }
+      await refreshSkills()
+      setStatus(`已从 Marketplace 安装 ${skill.name}`)
+    } finally {
+      setMktInstalling(null)
+    }
   }
 
   async function syncSkills() {
@@ -389,10 +447,10 @@ export function App() {
     setPendingPerm(null)
   }
 
-  const panelStyle = { fontSize: 12, display: 'flex', flexDirection: 'column' as const, gap: 6 }
+  const isInstalled = (slug: string) => installed.some((s) => s.source_ref === slug || s.skill_id === slug)
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', minHeight: '100vh', position: 'relative' }}>
+    <div style={{ display: 'grid', gridTemplateColumns: '300px 1fr', minHeight: '100vh', position: 'relative' }}>
       {pendingPerm && (
         <div
           style={{
@@ -496,48 +554,139 @@ export function App() {
         )}
 
         <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
-        <strong style={{ fontSize: 13 }}>技能</strong>
-        <div style={panelStyle}>
-          <label>
-            目录
-            <select
-              value={installRef}
-              onChange={(e) => setInstallRef(e.target.value)}
-              style={{ width: '100%', marginTop: 4, background: '#0f1117', color: 'inherit', border: '1px solid #2a2f3a' }}
-            >
-              {catalog.map((c) => (
-                <option key={c.skill_ref} value={c.skill_ref}>
-                  {c.name} ({c.skill_ref})
-                </option>
-              ))}
-            </select>
-          </label>
-          <button type="button" onClick={() => void installSkill()}>
-            安装
+
+        {/* ========== AI Marketplace Search ========== */}
+        <strong style={{ fontSize: 13 }}>AI Marketplace</strong>
+        <div style={{ display: 'flex', gap: 4 }}>
+          <input
+            style={{
+              flex: 1,
+              padding: '6px 8px',
+              borderRadius: 4,
+              border: '1px solid #2a2f3a',
+              background: '#0f1117',
+              color: 'inherit',
+              fontSize: 12,
+            }}
+            placeholder="搜索技能…"
+            value={mktQuery}
+            onChange={(e) => setMktQuery(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void searchMarketplace()}
+          />
+          <button
+            type="button"
+            onClick={() => void searchMarketplace()}
+            disabled={mktSearching || mktQuery.trim().length < 2}
+            style={{ fontSize: 12, whiteSpace: 'nowrap' }}
+          >
+            {mktSearching ? '…' : '搜索'}
           </button>
-          <button type="button" onClick={() => void syncSkills()}>
-            同步全部
-          </button>
-          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-            {installed.map((s) => (
-              <li key={s.skill_id} style={{ display: 'flex', justifyContent: 'space-between', gap: 4, marginBottom: 4 }}>
-                <span>
-                  {s.name} v{s.version}
-                </span>
-                <button type="button" style={{ fontSize: 11 }} onClick={() => void uninstallSkill(s.skill_id)}>
-                  卸
-                </button>
-              </li>
-            ))}
-          </ul>
-          {agentsPreview && (
-            <details style={{ opacity: 0.85 }}>
-              <summary>AGENTS.md 预览</summary>
-              <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, marginTop: 6 }}>{agentsPreview}</pre>
-            </details>
-          )}
         </div>
 
+        {mktResults.length > 0 && (
+          <div style={{ maxHeight: 280, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {mktResults.map((s) => (
+              <div
+                key={`${s.owner}/${s.slug}`}
+                style={{
+                  padding: 8,
+                  borderRadius: 6,
+                  border: '1px solid #2a2f3a',
+                  background: '#141821',
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 12 }}>{s.name}</strong>
+                  {isInstalled(s.slug) ? (
+                    <span style={{ fontSize: 10, color: '#4caf50' }}>已安装</span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={mktInstalling === s.slug}
+                      onClick={() => void installMarketplaceSkill(s)}
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                    >
+                      {mktInstalling === s.slug ? '安装中…' : '安装'}
+                    </button>
+                  )}
+                </div>
+                <div style={{ opacity: 0.7, marginTop: 2, lineHeight: 1.4 }}>
+                  {s.description.length > 80 ? s.description.slice(0, 80) + '…' : s.description}
+                </div>
+                <div style={{ opacity: 0.5, marginTop: 2, fontSize: 10 }}>
+                  {s.source_repo && <span>{s.source_repo}</span>}
+                  {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+
+        {/* ========== Local Catalog ========== */}
+        {catalog.length > 0 && (
+          <>
+            <strong style={{ fontSize: 13 }}>本地目录</strong>
+            <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <select
+                  value={installRef}
+                  onChange={(e) => setInstallRef(e.target.value)}
+                  style={{ flex: 1, background: '#0f1117', color: 'inherit', border: '1px solid #2a2f3a', fontSize: 12 }}
+                >
+                  {catalog.map((c) => (
+                    <option key={c.skill_ref} value={c.skill_ref}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" onClick={() => void installLocalSkill()} style={{ fontSize: 12 }}>
+                  安装
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+
+        {/* ========== Installed Skills ========== */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong style={{ fontSize: 13 }}>已安装 ({installed.length})</strong>
+          <button type="button" onClick={() => void syncSkills()} style={{ fontSize: 11 }}>
+            同步
+          </button>
+        </div>
+        <ul style={{ listStyle: 'none', padding: 0, margin: 0, fontSize: 12 }}>
+          {installed.map((s) => (
+            <li
+              key={s.skill_id}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 4,
+                marginBottom: 4,
+                padding: '4px 0',
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {s.name} <span style={{ opacity: 0.5 }}>v{s.version}</span>
+              </span>
+              <button type="button" style={{ fontSize: 11, flexShrink: 0 }} onClick={() => void uninstallSkill(s.skill_id)}>
+                卸载
+              </button>
+            </li>
+          ))}
+        </ul>
+        {agentsPreview && (
+          <details style={{ opacity: 0.85, fontSize: 12 }}>
+            <summary>AGENTS.md 预览</summary>
+            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, marginTop: 6 }}>{agentsPreview}</pre>
+          </details>
+        )}
       </aside>
       <main style={{ display: 'flex', flexDirection: 'column', padding: 16, gap: 12 }}>
         <header style={{ fontSize: 14, opacity: 0.85 }}>{status}</header>

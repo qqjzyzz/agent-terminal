@@ -399,6 +399,14 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     return c.json({ catalog, trace_id: c.get('traceId') })
   })
 
+  app.get('/api/v1/skills/marketplace/search', async (c) => {
+    const q = c.req.query('q')?.trim()
+    if (!q || q.length < 2) return err(c, 400, 'INVALID_QUERY', 'q must be >= 2 chars')
+    const limit = Math.min(Number(c.req.query('limit')) || 10, 10)
+    const results = await skills.searchMarketplace(q, limit)
+    return c.json({ results, query: q, trace_id: c.get('traceId') })
+  })
+
   app.get('/api/v1/skills', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = await store.sandboxForUser(userId)
@@ -421,11 +429,15 @@ export function createApp(store: SessionStore, hub: SessionSseHub, skills: Skill
     } catch {
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
-    const ref = (body as { skill_ref?: unknown }).skill_ref
+    const b = body as { skill_ref?: unknown; source?: unknown; owner?: unknown; source_repo?: unknown }
+    const ref = b.skill_ref
     if (typeof ref !== 'string' || !ref.trim()) {
       return err(c, 400, 'INVALID_BODY', 'skill_ref required')
     }
-    const result = await skills.install(sandbox_id, ref)
+    const source = (typeof b.source === 'string' ? b.source : 'local') as 'local' | 'marketplace'
+    const owner = typeof b.owner === 'string' ? b.owner : undefined
+    const sourceRepo = typeof b.source_repo === 'string' ? b.source_repo : undefined
+    const result = await skills.install(sandbox_id, ref, { source, owner, source_repo: sourceRepo })
     if ('error' in result) return err(c, 400, 'SKILL_INSTALL_FAILED', result.error)
     return c.json({
       skill: result.skill,

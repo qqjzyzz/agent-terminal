@@ -2,18 +2,25 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { InstalledSkill } from './skill-registry.js'
 import { SkillRegistry } from './skill-registry.js'
+import type { MarketplaceClient, MarketplaceSearchResult } from './marketplace-client.js'
 
 export type CatalogSkill = { skill_ref: string; name: string; description: string }
 
 /**
- * Catalog from local fixtures; when `opencodeWorkspaceDir` is set, install/sync write under
+ * Catalog from controlled source root (`SKILLS_GIT_BASE` in API env).
+ * When `opencodeWorkspaceDir` is set, install/sync write under
  * `<workspace>/.claude/skills/` (OpenCode discovery).
+ *
+ * Marketplace integration: when a MarketplaceClient is provided, supports
+ * searching the external AI Marketplace and installing skills from it
+ * (architecture: AI Marketplace → git clone → Skills 服务 → upload → .claude/skills/).
  */
 export class SkillsService {
   constructor(
     private registry: SkillRegistry,
-    private catalogRoot: string,
+    private catalogRoot: string | null,
     private opencodeWorkspaceDir: string | null = null,
+    private marketplace: MarketplaceClient | null = null,
   ) {}
 
   /** Writes `AGENTS.md` at workspace root when OpenCode directory is configured (dev doc §4.3). */
@@ -24,7 +31,9 @@ export class SkillsService {
     await fs.writeFile(p, body, 'utf8')
   }
 
+  /** List local catalog skills (from SKILLS_GIT_BASE). */
   async listCatalog(): Promise<CatalogSkill[]> {
+    if (!this.catalogRoot) return []
     const entries = await fs.readdir(this.catalogRoot, { withFileTypes: true }).catch(() => [] as import('node:fs').Dirent[])
     const out: CatalogSkill[] = []
     for (const ent of entries) {
@@ -40,6 +49,12 @@ export class SkillsService {
       })
     }
     return out.sort((a, b) => a.skill_ref.localeCompare(b.skill_ref))
+  }
+
+  /** Search the external AI Marketplace. */
+  async searchMarketplace(query: string, limit = 10): Promise<MarketplaceSearchResult[]> {
+    if (!this.marketplace?.enabled) return []
+    return this.marketplace.search(query, limit)
   }
 
   async syncInstalledFromWorkspace(sandboxId: string): Promise<void> {
@@ -69,9 +84,31 @@ export class SkillsService {
     this.registry.setAllForSandbox(sandboxId, rows)
   }
 
-  async install(sandboxId: string, skillRef: string): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
+  /**
+   * Install a skill. Supports two sources:
+   * - `source === 'local'` (default): install from local SKILLS_GIT_BASE catalog
+   * - `source === 'marketplace'`: download from AI Marketplace (Agent Skills Hub)
+   */
+  async install(
+    sandboxId: string,
+    skillRef: string,
+    opts?: { source?: 'local' | 'marketplace'; owner?: string; source_repo?: string },
+  ): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
     const ref = skillRef.trim()
     if (!ref) return { error: 'skill_ref required' }
+    const source = opts?.source ?? 'local'
+
+    if (source === 'marketplace') {
+      return this.installFromMarketplace(sandboxId, ref, opts?.owner ?? '', opts?.source_repo ?? '')
+    }
+    return this.installFromLocalCatalog(sandboxId, ref)
+  }
+
+  private async installFromLocalCatalog(
+    sandboxId: string,
+    ref: string,
+  ): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
+    if (!this.catalogRoot) return { error: 'local catalog not configured (SKILLS_GIT_BASE)' }
     const srcDir = path.join(this.catalogRoot, ref)
     const mdPath = path.join(srcDir, 'SKILL.md')
     const raw = await fs.readFile(mdPath, 'utf8').catch(() => '')
@@ -89,11 +126,46 @@ export class SkillsService {
       return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
     }
 
-    const skill = this.registry.upsert(sandboxId, {
-      name,
-      source_ref: ref,
-      version: '0.0.1',
-    })
+    const skill = this.registry.upsert(sandboxId, { name, source_ref: ref, version: '0.0.1' })
+    return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
+  }
+
+  /**
+   * Install from AI Marketplace.
+   * Architecture: AI Marketplace → (git clone) → Skills 服务 → upload SKILL.md → .claude/skills/
+   */
+  private async installFromMarketplace(
+    sandboxId: string,
+    slug: string,
+    owner: string,
+    sourceRepo: string,
+  ): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
+    if (!this.marketplace) return { error: 'marketplace not configured' }
+
+    const destRoot = this.opencodeWorkspaceDir
+      ? path.join(this.opencodeWorkspaceDir, '.claude/skills', slug)
+      : null
+
+    if (!destRoot) {
+      const detail = await this.marketplace.getSkillDetail(owner, slug)
+      if (!detail?.skill_md_raw) return { error: 'could not fetch skill from marketplace' }
+      const name = parseFrontmatter(detail.skill_md_raw, 'name') ?? detail.name ?? slug
+      const skill = this.registry.upsert(sandboxId, {
+        name,
+        source_ref: `marketplace:${owner}/${slug}`,
+        version: detail.latest_version ?? '0.0.1',
+      })
+      return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
+
+    const result = await this.marketplace.downloadToDir(owner, slug, sourceRepo, destRoot)
+    if (!result.ok) return { error: result.error ?? 'marketplace download failed' }
+
+    await this.syncInstalledFromWorkspace(sandboxId)
+    const skill = this.registry.list(sandboxId).find((s) => s.source_ref === slug)
+    if (!skill) return { error: 'marketplace install: sync failed after download' }
+    await this.persistAgentsMd(sandboxId)
+    console.log(`[skills] installed from marketplace: ${owner}/${slug} → ${destRoot} (${result.files.join(', ')})`)
     return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
   }
 
@@ -102,7 +174,8 @@ export class SkillsService {
       const list = this.registry.list(sandboxId)
       const row = list.find((s) => s.skill_id === skillId)
       const dirName = row?.source_ref ?? skillId
-      const dir = path.join(this.opencodeWorkspaceDir, '.claude/skills', dirName)
+      const cleanRef = dirName.replace(/^marketplace:.*\//, '')
+      const dir = path.join(this.opencodeWorkspaceDir, '.claude/skills', cleanRef)
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
       await this.syncInstalledFromWorkspace(sandboxId)
       await this.persistAgentsMd(sandboxId)

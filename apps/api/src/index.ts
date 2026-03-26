@@ -12,12 +12,14 @@ import { readOpencodeConfig } from './opencode-client.js'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SandboxManager } from './sandbox-binding.js'
 import { ensureServiceToken } from './auth-context.js'
+import { MarketplaceClient } from './marketplace-client.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 loadEnv({ path: path.join(__dirname, '../.env') })
-const catalogRoot = process.env.SKILLS_GIT_BASE?.trim()
-if (!catalogRoot) {
-  throw new Error('SKILLS_GIT_BASE is required for M1 controlled skill source')
+const catalogRoot = process.env.SKILLS_GIT_BASE?.trim() || null
+const marketplaceUrl = process.env.SKILLS_MARKETPLACE_URL?.trim() || 'https://agentskillhub.dev'
+if (!catalogRoot && !marketplaceUrl) {
+  throw new Error('SKILLS_GIT_BASE or SKILLS_MARKETPLACE_URL is required')
 }
 
 ensureServiceToken()
@@ -40,7 +42,8 @@ const hub = new SessionSseHub()
 const sseBridge = ocCfg ? new OpencodeSseBridge(ocCfg, hub) : null
 sseBridge?.start()
 
-const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null)
+const marketplace = marketplaceUrl ? new MarketplaceClient(marketplaceUrl) : null
+const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null, marketplace)
 const mcp = new McpRegistry()
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
@@ -62,7 +65,8 @@ serve({ fetch: app.fetch, port }, (info) => {
   const ocUrl = process.env.OPENCODE_BASE_URL?.trim()
   const ocDir = process.env.OPENCODE_DIRECTORY?.trim()
   console.log(`api listening on http://localhost:${info.port}`)
-  console.log(`skills catalog: ${catalogRoot}`)
+  console.log(`skills catalog: ${catalogRoot ?? '(none)'}`)
+  console.log(`skills marketplace: ${marketplaceUrl || '(disabled)'}`)
   console.log(`cors origins: ${process.env.CORS_ALLOWED_ORIGINS?.trim() || '(default: localhost:5173)'}`)
   if (ocUrl && ocDir) {
     console.log(`opencode proxy: ${ocUrl} (directory: ${ocDir})`)
