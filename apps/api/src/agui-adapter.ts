@@ -66,6 +66,14 @@ export async function handleAgUiRequest(
     return
   }
 
+  const openToolCalls: Array<{ toolCallId: string; toolName: string }> = []
+  const flushOpenToolCalls = () => {
+    while (openToolCalls.length > 0) {
+      const o = openToolCalls.pop()!
+      writer.write(sseEvent('TOOL_CALL_END', { toolCallId: o.toolCallId, toolCallName: o.toolName }))
+    }
+  }
+
   try {
     // Resolve or create an OpenCode session from the AG-UI threadId.
     let ocSessionId: string
@@ -91,8 +99,7 @@ export async function handleAgUiRequest(
     // Collect deltas from the hub while the blocking call runs.
     const deltas: string[] = []
     let messageStartSent = false
-    // AG-UI requires TOOL_CALL_END to use the same toolCallId as TOOL_CALL_START.
-    const openToolCallIds: string[] = []
+    // AG-UI: TOOL_CALL_END must reuse TOOL_CALL_START's toolCallId; RUN_FINISHED requires no open tools.
     const unsub = hub.subscribe(threadId, (payload) => {
       if (payload.event === 'message.delta') {
         const data = payload.data as Record<string, unknown>
@@ -108,20 +115,19 @@ export async function handleAgUiRequest(
       } else if (payload.event === 'tool.start') {
         const data = payload.data as Record<string, unknown>
         const toolCallId = randomUUID()
-        openToolCallIds.push(toolCallId)
+        const toolName = (data.tool_name as string) ?? 'unknown'
+        openToolCalls.push({ toolCallId, toolName })
         writer.write(sseEvent('TOOL_CALL_START', {
           toolCallId,
-          toolCallName: data.tool_name ?? 'unknown',
+          toolCallName: toolName,
           parentMessageId: messageId,
         }))
       } else if (payload.event === 'tool.end') {
         const data = payload.data as Record<string, unknown>
-        const toolCallId = openToolCallIds.pop()
-        if (!toolCallId) return
-        writer.write(sseEvent('TOOL_CALL_END', {
-          toolCallId,
-          toolCallName: data.tool_name ?? 'unknown',
-        }))
+        const o = openToolCalls.pop()
+        if (!o) return
+        const toolCallName = (data.tool_name as string) ?? o.toolName
+        writer.write(sseEvent('TOOL_CALL_END', { toolCallId: o.toolCallId, toolCallName }))
       }
     })
 
@@ -140,9 +146,13 @@ export async function handleAgUiRequest(
       writer.write(sseEvent('TEXT_MESSAGE_CONTENT', { messageId, delta: reply }))
     }
 
+    // OpenCode may emit tool.start before HTTP returns; tool.end can arrive late or never on this hub.
+    flushOpenToolCalls()
+
     writer.write(sseEvent('TEXT_MESSAGE_END', { messageId }))
     writer.write(sseEvent('RUN_FINISHED', { threadId, runId }))
   } catch (e) {
+    flushOpenToolCalls()
     const msg = e instanceof Error ? e.message : String(e)
     writer.write(sseEvent('RUN_ERROR', { message: msg }))
   }

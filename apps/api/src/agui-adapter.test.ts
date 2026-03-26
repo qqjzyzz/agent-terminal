@@ -209,6 +209,64 @@ describe('agui-adapter', () => {
     expect(end?.toolCallId).toBe(start?.toolCallId)
   })
 
+  it('emits TOOL_CALL_END before RUN_FINISHED when tool.end never arrives', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/message')) {
+        return new Response(JSON.stringify({ parts: [{ type: 'text', text: 'ok' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 200 })
+    }))
+
+    const store = new SessionStore()
+    await store.createOcSession('user1', 'CK', 't-orphan')
+    const hub = new SessionSseHub()
+    const writer = mockWriter()
+
+    const p = handleAgUiRequest(
+      {
+        threadId: 't-orphan',
+        runId: 'r-orphan',
+        messages: [{ id: 'm1', role: 'user', content: 'x' }],
+      },
+      writer,
+      store,
+      hub,
+      null,
+      'user1',
+    )
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    hub.publish('t-orphan', {
+      event: 'tool.start',
+      data: { tool_name: 'read_file', session_id: 't-orphan' },
+    })
+
+    await p
+
+    const events = parseEvents(writer.chunks)
+    const types = events.map((e) => e.type)
+    const startIdx = types.indexOf('TOOL_CALL_START')
+    const endIdx = types.indexOf('TOOL_CALL_END')
+    const finishedIdx = types.indexOf('RUN_FINISHED')
+
+    expect(startIdx).toBeGreaterThanOrEqual(0)
+    expect(endIdx).toBeGreaterThan(startIdx)
+    expect(finishedIdx).toBeGreaterThan(endIdx)
+
+    const start = events[startIdx] as { toolCallId?: string }
+    const end = events[endIdx] as { toolCallId?: string }
+    expect(end.toolCallId).toBe(start.toolCallId)
+  })
+
   it('emits RUN_ERROR on OpenCode failure', async () => {
     vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
     vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
