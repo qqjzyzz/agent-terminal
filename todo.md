@@ -1,7 +1,8 @@
 # Agent Terminal — 待实施清单
 
 > 对照 `docs/project/agent-terminal-development.md` v0.2.1 §10.2 最终验收清单与仓库根目录 `stru.jpg` 架构基线。  
-> **进度巡检：** 2026-03-26（以仓库当前实现为准，PM 视角对齐「最终结果」）  
+> **进度巡检：** 2026-03-26（PM 视角，与仓库 `apps/api` + `apps/proxy` + `apps/web` 当前实现对齐）  
+> **测试基线（验证）：** 仓库根目录执行 `npm run test` → **138 passed · 1 skipped · 0 failed**（14 测试文件；`app.real-llm.test.ts` 默认 skip）  
 > 状态标记：`[ ]` 未开始 · `[~]` 部分完成 / 待硬化
 
 ---
@@ -11,14 +12,25 @@
 | 交付主线（§10.1） | 当前状态 | 主要缺口 |
 |------------------|----------|----------|
 | **技能链路**（目录 → 安装/同步 → 沙箱 `.claude/skills` + `AGENTS.md`） | **[x] 闭环** | Bun Proxy `:8080` `/skill/*` HTTP 上传已实现；本地目录 + Marketplace + Proxy 三通道可用 |
-| **治理与运维**（权限、审计、回收、多实例） | **[~] 大部分达标** | 审计已结构化落盘（SQLite audit_log）；MCP 已持久化；管理端点已鉴权；无 `deploy/`；`SessionSseHub` 单进程 |
+| **治理与运维**（权限、审计、回收、多实例） | **[~] 大部分达标** | 审计已结构化落盘（SQLite `audit_log`）；MCP 已持久化；管理端点已鉴权；无 `deploy/`；`SessionSseHub` 单进程 |
 
 **§10.2 最终验收清单（镜像）**
 
 - [x] 分层与命名与架构图一致；Bun Proxy 层已实现（`apps/proxy/`）。
 - [x] 技能安装/同步/卸载与 `AGENTS.md` 在**单工作区**模型下可用；经 Proxy HTTP 上传已实现。
 - [x] 安全达标；审计结构化落盘（SQLite `audit_log`），日志留存 `LOG_RETENTION_DAYS` 可配。
-- [~] 对话链路无 mock 分支；`store.createSession`（memory）仍在代码中但 HTTP 创建会话仅走 OpenCode。
+- [~] **对外 HTTP 创建会话**仅走 OpenCode（`POST /api/v1/sessions` → `createOcSession`）；`createSession`（`message_source: memory`）仍保留在 `SessionStore` / `SqliteSessionStore`（测试与存储层 API 一致），与「生产对话走 OpenCode」叙事需文档化或收敛为测试专用。
+
+---
+
+## PM 建议：下一轮交付优先级（2026-03-26）
+
+> 在 P0/P1 已闭环前提下，按**可验收交付**与**风险暴露面**排序。
+
+1. **P2 §10** — 增加 `deploy/`（Compose + API/Web/Proxy 镜像或文档化启动顺序）、并为 **API 进程**补充独立就绪探针（当前 **`apps/proxy`** 已有 `GET /health`**；**`apps/api` 根路径无 `/health` `/healthz`**，不利于编排探活）。
+2. **叙事收口** — 明确 `createSession(memory)` 的用途（仅测试 / 内部）或删除并调整 `SqliteSessionStore` 测试策略，消除与「无 mock 对话链」的歧义。
+3. **P2 §12** — 前端 Vitest + 一条主路径 E2E + CI 固定 `npm run test`，并对 `REAL_LLM_E2E` 在 staging 策略化启用。
+4. **P2 §9 / §11** — 前端重构与 `packages/shared/` 按团队痛点并行或先后排期。
 
 ---
 
@@ -30,7 +42,7 @@
 
 - [x] `.claude/skills/` 与 `AGENTS.md` 同步机制已实现（API 进程写盘 + Proxy HTTP 上传）
 - [x] OpenCode Server `:4096` 已接入（通过 `OPENCODE_BASE_URL` 访问）
-- [x] 独立 Bun Proxy `:8080`（CORS/转发/`/skill/*`/`/opencode/*`）已实现
+- [x] 独立 Bun Proxy `:8080`（CORS/转发/`/skill/*`/`/opencode/*`）已实现；**`GET /health` 在 Proxy**
 - [~] 工具执行（Bash/文件/MCP）能力依赖 OpenCode，业务侧仅完成权限协商与事件编排
 - [~] SSE 事件流主干已实现，但仍为单进程 Hub（未水平扩展）
 
@@ -91,7 +103,7 @@
 ### 10. 部署与运维
 
 - [ ] `deploy/`、Compose、Dockerfile、K8s/Helm
-- [ ] `GET /healthz`（或等价就绪探针）
+- [ ] **API** 就绪探针：`GET /healthz`（或等价），与 **`apps/proxy` 已有 `/health`** 区分职责并在文档中写清探活策略
 
 > 参考：§8
 
@@ -110,7 +122,7 @@
 
 ### 13. 审计日志落盘
 
-- [ ] 结构化请求日志、`trace_id` 与沙箱侧关联、脱敏规则
+- [ ] 结构化请求日志、`trace_id` 与沙箱侧关联、脱敏规则（当前响应已带 `trace_id`；全链路关联与脱敏策略仍待产品化）
 
 > 参考：§5.2
 
@@ -149,20 +161,20 @@
 |------|------|
 | 无速率限制 | 缺 per-user / per-IP 限流 |
 | 工作区与基线 | 大量未跟踪文件时，先固化产品代码提交基线 |
-| `mock-agent.ts` | 无引用，可删除或移至 `fixtures/` |
-| `store.createSession`（memory） | 与「禁用 mock」叙事冲突；可删或仅限测试入口 |
-| 前端 `[perm]` | 调试手段，生产需移除 |
+| `mock-agent.ts` | 当前仓库内 **无 TS/TSX 引用**（可删除或移至 `fixtures/`） |
+| `createSession`（memory） | 未用于 `POST /api/v1/sessions`；与「全链路 OpenCode」表述易混淆 — 建议文档化、deprecated 或测试隔离 |
+| 消息中的 `[perm]` 片段 | `apps/api/src/app.ts` 在 `POST .../messages` 中 **从用户正文 strip** `[perm]`（开发期便利）；若保留需产品说明，若上线应移除或改为显式调试开关 |
 | OpenAPI 版本号 | 与实现同步 bump，纳入 CI 校验 |
 
 ---
 
 ## QA 待优化清单（2026-03-26）
 
-> 测试基线：96 passed · 1 skipped · 0 failed（8 测试文件）
+> 测试基线：**138 passed · 1 skipped · 0 failed**（`npm run test`，monorepo 根目录）
 
 | # | 严重度 | 问题描述 | 建议 |
 |---|--------|---------|------|
-| 1 | P2 | `app.real-llm.test.ts` 始终 skip — CI 缺少真实 OpenCode E2E 策略 | 配置 `REAL_LLM_E2E=1` + staging OpenCode 定期跑 |
+| 1 | P2 | `app.real-llm.test.ts` 默认 skip — CI 缺少真实 OpenCode E2E 策略 | 配置 `REAL_LLM_E2E=1` + staging OpenCode 定期跑 |
 | 2 | P2 | 前端零测试覆盖 | 引入 Vitest + @testing-library/react |
 | 3 | P2 | E2E 测试缺失 | 至少覆盖「创建会话→发送消息→收到回复」主路径 |
 | 4 | P3 | `/api/v1/copilotkit` 端点未被单元测试直接覆盖 | mock CopilotRuntime 后验证 handler |
@@ -170,7 +182,7 @@
 | 6 | P3 | `DefaultSandboxProvider` 文件系统操作未被测试 | 补 tmpdir 级集成测试 |
 | 7 | P3 | `skills-service.ts` 缺少正路径集成测试 | mock SKILL.md 验证完整安装流 |
 | 8 | P3 | CORS 无 OPTIONS 预检专项测试 | 补 OPTIONS 请求断言 |
-| 9 | P3 | `store.createSession` 仍在代码中 | 标记 deprecated 或限定测试调用 |
+| 9 | P3 | `createSession`（memory）仍存在于双 Store | 与 PM「叙事收口」项联动：测试专用或删除路径 |
 
 ---
 
@@ -180,6 +192,6 @@
 |------|------|
 | 2026-03-26 | 初版：P0/P1/P2/P3 全量梳理 |
 | 2026-03-26 | P0 §1/§2/§3 开发完成 + 硬化；P1 §6 韧性策略完成 |
-| 2026-03-26 | QA 巡检：96 passed / 0 failed；P0 §1-§4 + P1 §6 全量验证通过 |
 | 2026-03-26 | **整理清档**：移除已完成且测试通过的 §1 CopilotKit/AG-UI、§2 流式 SSE、§3 身份认证、§6 韧性策略；精简执行摘要与工程债务；QA 报告仅保留待优化项 |
 | 2026-03-26 | **P0 §4 + P1 §5/§7/§8 开发完成**：DockerSandboxProvider + 工厂模式；Bun Proxy :8080；SQLite 持久化（Session/Message/Binding/MCP/Audit）；管理端点鉴权；MCP 一致性校验；138 测试全通过 |
+| 2026-03-26 | **PM 同步仓库**：统一测试数字与验证命令；区分 Proxy `/health` 与 API 缺省探针；修正 `createSession` / `[perm]` / `mock-agent` 与代码一致；新增「下一轮交付优先级」 |
