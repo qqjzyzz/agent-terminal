@@ -240,13 +240,29 @@ export async function opencodeSendMessage(
   sessionId: string,
   userText: string,
 ): Promise<unknown> {
-  const res = await opencodeResilientFetch(cfg, `/session/${encodeURIComponent(sessionId)}/message`, {
-    method: 'POST',
-    headers: baseHeaders(cfg),
-    body: JSON.stringify({
-      parts: [{ type: 'text', text: userText }],
-    }),
-  })
+  // POST /message is non-idempotent — retrying would create duplicate messages.
+  // Use a single attempt with only a timeout guard (no retry loop).
+  const url = `${cfg.baseUrl}/session/${encodeURIComponent(sessionId)}/message`
+  const signal = AbortSignal.timeout(OPENCODE_FETCH_TIMEOUT_MS)
+  const key = circuitKey(cfg)
+  circuitCheck(key)
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: baseHeaders(cfg),
+      body: JSON.stringify({ parts: [{ type: 'text', text: userText }] }),
+      signal,
+    })
+    circuitOnSuccess(key)
+  } catch (e) {
+    circuitOnFailure(key)
+    if (e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError')) {
+      throw new Error(`opencode timeout after ${OPENCODE_FETCH_TIMEOUT_MS}ms`)
+    }
+    const msg = e instanceof Error ? e.message : String(e)
+    throw new Error(`opencode unreachable at ${cfg.baseUrl}: ${msg}`)
+  }
   const text = await res.text()
   if (!res.ok) {
     let msg = text.slice(0, 800)
