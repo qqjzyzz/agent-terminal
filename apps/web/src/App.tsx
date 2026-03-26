@@ -497,102 +497,66 @@ export function App() {
   const isInstalled = (slug: string) => installed.some((s) => s.source_ref === slug || s.skill_id === slug)
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '300px 1fr', minHeight: '100vh', position: 'relative' }}>
+    <div className="at-app">
       {pendingPerm && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.55)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 50,
-          }}
-        >
-          <div
-            style={{
-              background: '#1a1f2e',
-              border: '1px solid #2a2f3a',
-              borderRadius: 10,
-              padding: 20,
-              maxWidth: 420,
-            }}
-          >
+        <div className="at-perm-overlay">
+          <div className="at-perm-card">
             <strong>工具权限确认</strong>
-            <p style={{ marginTop: 8, opacity: 0.9 }}>{pendingPerm.reason}</p>
-            <p style={{ fontSize: 11, opacity: 0.65 }}>
+            <p>{pendingPerm.reason}</p>
+            <p className="at-perm-meta">
               tool: {pendingPerm.tool_name} · id: {pendingPerm.request_id.slice(0, 8)}…
             </p>
-            <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
-              <button type="button" onClick={() => void resolvePermission(true)}>
+            <div className="at-perm-actions">
+              <button type="button" className="at-btn at-btn--danger" onClick={() => void resolvePermission(true)}>
                 允许
               </button>
-              <button type="button" onClick={() => void resolvePermission(false)}>
+              <button type="button" className="at-btn" onClick={() => void resolvePermission(false)}>
                 拒绝
               </button>
             </div>
           </div>
         </div>
       )}
-      <aside style={{ borderRight: '1px solid #2a2f3a', padding: 12, display: 'flex', flexDirection: 'column', gap: 10, overflow: 'auto' }}>
-        <strong>Agent Terminal</strong>
-        <span style={{ fontSize: 12, opacity: 0.75 }}>沙箱: {sandbox || '…'}</span>
-        <div style={{ display: 'flex', gap: 4 }}>
+      <aside className="at-sidebar">
+        <strong className="at-brand">Agent Terminal</strong>
+        <span className="at-meta">沙箱: {sandbox || '…'}</span>
+        <div className="at-seg">
           <button
             type="button"
+            className={`at-seg__btn${chatMode === 'custom' ? ' at-seg__btn--on' : ''}`}
             onClick={() => setChatMode('custom')}
-            style={{ flex: 1, opacity: chatMode === 'custom' ? 1 : 0.5, fontWeight: chatMode === 'custom' ? 700 : 400 }}
           >
             自研面板
           </button>
           <button
             type="button"
+            className={`at-seg__btn${chatMode === 'copilotkit' ? ' at-seg__btn--on' : ''}`}
             onClick={() => setChatMode('copilotkit')}
-            style={{ flex: 1, opacity: chatMode === 'copilotkit' ? 1 : 0.5, fontWeight: chatMode === 'copilotkit' ? 700 : 400 }}
           >
             CopilotChat
           </button>
         </div>
         {chatMode === 'custom' && (
           <>
-            <button type="button" onClick={() => void createSession()}>
+            <button type="button" className="at-btn at-btn--block" onClick={() => void createSession()}>
               新建会话
             </button>
-            <button type="button" onClick={() => void refreshSessions()}>
+            <button type="button" className="at-btn at-btn--block" onClick={() => void refreshSessions()}>
               刷新列表
             </button>
           </>
         )}
         {chatMode === 'custom' && (
-          <ul style={{ listStyle: 'none', padding: 0, margin: 0, overflow: 'auto', maxHeight: 220 }}>
+          <ul className="at-session-list">
             {sessions.map((s) => (
               <li
                 key={s.session_id}
-                style={{
-                  marginBottom: 6,
-                  padding: 8,
-                  borderRadius: 6,
-                  background: s.session_id === activeId ? '#1e2433' : 'transparent',
-                  border: '1px solid #2a2f3a',
-                }}
+                className={`at-session-item${s.session_id === activeId ? ' at-session-item--active' : ''}`}
               >
-                <button
-                  type="button"
-                  onClick={() => void selectSession(s.session_id)}
-                  style={{
-                    width: '100%',
-                    textAlign: 'left',
-                    background: 'none',
-                    border: 'none',
-                    color: 'inherit',
-                    cursor: 'pointer',
-                    padding: 0,
-                  }}
-                >
+                <button type="button" className="at-session-title" onClick={() => void selectSession(s.session_id)}>
                   {s.title}
                 </button>
-                <button type="button" onClick={() => void removeSession(s.session_id)} style={{ marginTop: 4, fontSize: 12 }}>
+                <button type="button" className="at-btn at-btn--sm at-session-del" onClick={() => void removeSession(s.session_id)}>
                   删除
                 </button>
               </li>
@@ -600,21 +564,13 @@ export function App() {
           </ul>
         )}
 
-        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+        <hr className="at-hr" />
 
         {/* ========== AI Marketplace Search ========== */}
-        <strong style={{ fontSize: 13 }}>AI Marketplace</strong>
-        <div style={{ display: 'flex', gap: 4 }}>
+        <strong className="at-section-label">AI Marketplace</strong>
+        <div className="at-row">
           <input
-            style={{
-              flex: 1,
-              padding: '6px 8px',
-              borderRadius: 4,
-              border: '1px solid #2a2f3a',
-              background: '#0f1117',
-              color: 'inherit',
-              fontSize: 12,
-            }}
+            className="at-field"
             placeholder="搜索技能…"
             value={mktQuery}
             onChange={(e) => setMktQuery(e.target.value)}
@@ -622,46 +578,37 @@ export function App() {
           />
           <button
             type="button"
+            className="at-btn"
             onClick={() => void searchMarketplace()}
             disabled={mktSearching || mktQuery.trim().length < 2}
-            style={{ fontSize: 12, whiteSpace: 'nowrap' }}
           >
             {mktSearching ? '…' : '搜索'}
           </button>
         </div>
 
         {mktResults.length > 0 && (
-          <div style={{ maxHeight: 280, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="at-mkt-scroll">
             {mktResults.map((s) => (
-              <div
-                key={`${s.owner}/${s.slug}`}
-                style={{
-                  padding: 8,
-                  borderRadius: 6,
-                  border: '1px solid #2a2f3a',
-                  background: '#141821',
-                  fontSize: 12,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 12 }}>{s.name}</strong>
+              <div key={`${s.owner}/${s.slug}`} className="at-mkt-tile">
+                <div className="at-mkt-tile__head">
+                  <strong className="at-mkt-tile__name">{s.name}</strong>
                   {isInstalled(s.slug) ? (
-                    <span style={{ fontSize: 10, color: '#4caf50' }}>已安装</span>
+                    <span className="at-badge">已安装</span>
                   ) : (
                     <button
                       type="button"
+                      className="at-btn at-btn--sm"
                       disabled={mktInstalling === s.slug}
                       onClick={() => void installMarketplaceSkill(s)}
-                      style={{ fontSize: 11, padding: '2px 8px' }}
                     >
                       {mktInstalling === s.slug ? '安装中…' : '安装'}
                     </button>
                   )}
                 </div>
-                <div style={{ opacity: 0.7, marginTop: 2, lineHeight: 1.4 }}>
+                <div className="at-mkt-tile__desc">
                   {s.description.length > 80 ? s.description.slice(0, 80) + '…' : s.description}
                 </div>
-                <div style={{ opacity: 0.5, marginTop: 2, fontSize: 10 }}>
+                <div className="at-mkt-tile__foot">
                   {s.source_repo && <span>{s.source_repo}</span>}
                   {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
                 </div>
@@ -670,76 +617,60 @@ export function App() {
           </div>
         )}
 
-        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+        <hr className="at-hr" />
 
         {/* ========== Local Catalog ========== */}
         {catalog.length > 0 && (
           <>
-            <strong style={{ fontSize: 13 }}>本地目录</strong>
-            <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <select
-                  value={installRef}
-                  onChange={(e) => setInstallRef(e.target.value)}
-                  style={{ flex: 1, background: '#0f1117', color: 'inherit', border: '1px solid #2a2f3a', fontSize: 12 }}
-                >
-                  {catalog.map((c) => (
-                    <option key={c.skill_ref} value={c.skill_ref}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-                <button type="button" onClick={() => void installLocalSkill()} style={{ fontSize: 12 }}>
-                  安装
-                </button>
-              </div>
+            <strong className="at-section-label">本地目录</strong>
+            <div className="at-row">
+              <select className="at-select" value={installRef} onChange={(e) => setInstallRef(e.target.value)}>
+                {catalog.map((c) => (
+                  <option key={c.skill_ref} value={c.skill_ref}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="at-btn" onClick={() => void installLocalSkill()}>
+                安装
+              </button>
             </div>
           </>
         )}
 
-        <hr style={{ border: 'none', borderTop: '1px solid #2a2f3a', margin: '4px 0' }} />
+        <hr className="at-hr" />
 
         {/* ========== Installed Skills ========== */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ fontSize: 13 }}>已安装 ({installed.length})</strong>
-          <button type="button" onClick={() => void syncSkills()} style={{ fontSize: 11 }}>
+        <div className="at-installed-head">
+          <strong className="at-section-label">已安装 ({installed.length})</strong>
+          <button type="button" className="at-btn at-btn--sm" onClick={() => void syncSkills()}>
             同步
           </button>
         </div>
-        <ul style={{ listStyle: 'none', padding: 0, margin: 0, fontSize: 12 }}>
+        <ul className="at-installed-list">
           {installed.map((s) => (
-            <li
-              key={s.skill_id}
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 4,
-                marginBottom: 4,
-                padding: '4px 0',
-              }}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {s.name} <span style={{ opacity: 0.5 }}>v{s.version}</span>
+            <li key={s.skill_id}>
+              <span className="at-installed-name">
+                {s.name} <span className="at-version">v{s.version}</span>
               </span>
-              <button type="button" style={{ fontSize: 11, flexShrink: 0 }} onClick={() => void uninstallSkill(s.skill_id)}>
+              <button type="button" className="at-btn at-btn--sm" onClick={() => void uninstallSkill(s.skill_id)}>
                 卸载
               </button>
             </li>
           ))}
         </ul>
         {agentsPreview && (
-          <details style={{ opacity: 0.85, fontSize: 12 }}>
+          <details className="at-details">
             <summary>AGENTS.md 预览</summary>
-            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, marginTop: 6 }}>{agentsPreview}</pre>
+            <pre>{agentsPreview}</pre>
           </details>
         )}
       </aside>
-      <main style={{ display: 'flex', flexDirection: 'column', padding: 16, gap: 12 }}>
-        <header style={{ fontSize: 14, opacity: 0.85 }}>{status}</header>
+      <main className="at-main">
+        <header className="at-status">{status}</header>
 
         {chatMode === 'copilotkit' ? (
-          <div style={{ flex: 1, overflow: 'hidden', borderRadius: 8, border: '1px solid #2a2f3a' }}>
+          <div className="at-chat-frame">
             <CopilotChat
               labels={{
                 title: 'Agent Terminal',
@@ -750,33 +681,24 @@ export function App() {
           </div>
         ) : (
           <>
-            <div
-              style={{
-                flex: 1,
-                overflow: 'auto',
-                border: '1px solid #2a2f3a',
-                borderRadius: 8,
-                padding: 12,
-                background: '#141821',
-              }}
-            >
-              {!activeId && <p>请选择或创建会话。当前链路为 OpenCode + 内网受控技能源。</p>}
+            <div className="at-thread">
+              {!activeId && <p className="at-thread__empty">请选择或创建会话。当前链路为 OpenCode + 内网受控技能源。</p>}
               {messages.map((m) => (
-                <div key={m.message_id} style={{ marginBottom: 12 }}>
-                  <div style={{ fontSize: 12, opacity: 0.6 }}>{m.role}</div>
-                  <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                <div key={m.message_id} className="at-msg">
+                  <div className="at-msg__role">{m.role}</div>
+                  <div className="at-msg__body">{m.content}</div>
                 </div>
               ))}
               {streaming && (
-                <div style={{ marginTop: 8, borderTop: '1px dashed #2a2f3a', paddingTop: 8 }}>
-                  <div style={{ fontSize: 12, opacity: 0.6 }}>assistant (streaming)</div>
-                  <div style={{ whiteSpace: 'pre-wrap' }}>{streaming}</div>
+                <div className="at-stream">
+                  <div className="at-msg__role">assistant (streaming)</div>
+                  <div className="at-msg__body">{streaming}</div>
                 </div>
               )}
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="at-composer">
               <input
-                style={{ flex: 1, padding: '10px 12px', borderRadius: 6, border: '1px solid #2a2f3a', background: '#0f1117', color: 'inherit' }}
+                className="at-composer__input"
                 placeholder={activeId ? '输入消息…' : '先选择会话'}
                 value={draft}
                 disabled={!activeId || !!streaming}
@@ -786,14 +708,14 @@ export function App() {
               {streaming ? (
                 <button
                   type="button"
+                  className="at-btn at-btn--danger"
                   disabled={aborting}
                   onClick={() => void abortGeneration()}
-                  style={{ background: '#c0392b', color: '#fff', border: 'none', borderRadius: 6, padding: '10px 16px', cursor: aborting ? 'wait' : 'pointer' }}
                 >
                   {aborting ? '停止中…' : '停止'}
                 </button>
               ) : (
-                <button type="button" disabled={!activeId} onClick={() => void send()}>
+                <button type="button" className="at-btn" disabled={!activeId} onClick={() => void send()}>
                   发送
                 </button>
               )}
