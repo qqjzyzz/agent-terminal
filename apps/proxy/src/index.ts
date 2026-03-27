@@ -14,6 +14,9 @@
  *   OPENCODE_DIRECTORY    — workspace root inside the sandbox
  *   CORS_ALLOWED_ORIGINS  — comma-separated origins (default http://localhost:3000)
  *   INTERNAL_SERVICE_TOKEN — shared secret for service-to-service auth
+ *
+ * Bun note: default HTTP idle timeout is 10s. OpenCode `/event` SSE can be quiet
+ * longer than that; we disable per-request idle timeout for those proxied streams.
  */
 
 import { Hono } from 'hono'
@@ -31,6 +34,11 @@ function env(key: string, fallback: string): string {
 const OPENCODE_BASE_URL = () => env('OPENCODE_BASE_URL', 'http://127.0.0.1:4096')
 const OPENCODE_DIRECTORY = () => env('OPENCODE_DIRECTORY', '/tmp/sandbox')
 const SERVICE_TOKEN = () => env('INTERNAL_SERVICE_TOKEN', '')
+const REQUIRE_SERVICE_TOKEN = () => {
+  const fallback = process.env.NODE_ENV === 'test' ? 'false' : 'true'
+  const raw = env('PROXY_REQUIRE_SERVICE_TOKEN', fallback).toLowerCase()
+  return raw === '1' || raw === 'true'
+}
 
 /** Strip path traversal and restrict to safe directory names. */
 function sanitizeSkillRef(raw: string | undefined): string | null {
@@ -40,6 +48,23 @@ function sanitizeSkillRef(raw: string | undefined): string | null {
   if (!safe || safe === '.' || safe === '..' || safe !== trimmed) return null
   if (!/^[a-zA-Z0-9._-]+$/.test(safe)) return null
   return safe
+}
+
+function sanitizePathSegments(rawPath: string): string[] | null {
+  const parts = rawPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (parts.length === 0) return null
+  const safeParts: string[] = []
+  for (const part of parts) {
+    if (part === '.' || part === '..') return null
+    const safe = part.replace(/[^a-zA-Z0-9._-]/g, '_')
+    if (!safe) return null
+    safeParts.push(safe)
+  }
+  return safeParts
 }
 
 function corsOrigins(): string[] {
@@ -65,6 +90,9 @@ function constantTimeEqual(a: string, b: string): boolean {
 app.use('/*', async (c, next) => {
   const token = c.req.header('X-Service-Token')
   const expected = SERVICE_TOKEN()
+  if (REQUIRE_SERVICE_TOKEN() && !expected) {
+    return c.json({ code: 'MISCONFIGURED', message: 'INTERNAL_SERVICE_TOKEN is required' }, 503)
+  }
   if (expected && (!token || !constantTimeEqual(token, expected))) {
     return c.json({ code: 'UNAUTHORIZED', message: 'invalid service token' }, 401)
   }
@@ -122,11 +150,12 @@ app.post('/skill/upload', async (c) => {
   const written: string[] = []
   for (const [filename, content] of Object.entries(body.files)) {
     if (typeof content !== 'string') continue
-    const safe = filename.replace(/\.\./g, '').replace(/[^a-zA-Z0-9._-]/g, '_')
-    const filePath = join(destDir, safe)
+    const safeParts = sanitizePathSegments(filename)
+    if (!safeParts) continue
+    const filePath = join(destDir, ...safeParts)
     await mkdir(dirname(filePath), { recursive: true })
     await writeFile(filePath, content, 'utf8')
-    written.push(safe)
+    written.push(safeParts.join('/'))
   }
 
   return c.json({ ok: true, skill_ref: ref, files_written: written }, 201)
@@ -143,6 +172,36 @@ app.delete('/skill/:ref', async (c) => {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     return c.json({ code: 'DELETE_FAILED', message: msg }, 500)
+  }
+})
+
+app.get('/skill/agents-md', async (c) => {
+  const file = join(OPENCODE_DIRECTORY(), 'AGENTS.md')
+  try {
+    const content = await readFile(file, 'utf8')
+    return c.json({ content })
+  } catch {
+    return c.json({ content: '' })
+  }
+})
+
+app.put('/skill/agents-md', async (c) => {
+  let body: { content?: unknown }
+  try {
+    body = await c.req.json()
+  } catch {
+    return c.json({ code: 'INVALID_BODY', message: 'invalid json' }, 400)
+  }
+  if (typeof body.content !== 'string') {
+    return c.json({ code: 'INVALID_BODY', message: 'content string required' }, 400)
+  }
+  const file = join(OPENCODE_DIRECTORY(), 'AGENTS.md')
+  try {
+    await writeFile(file, body.content, 'utf8')
+    return c.json({ ok: true })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return c.json({ code: 'WRITE_FAILED', message: msg }, 500)
   }
 })
 
@@ -196,6 +255,15 @@ app.all('/opencode/*', async (c) => {
 
 export { app }
 
+/** OpenCode SSE and similar long-lived streams must not hit Bun's default 10s idle close. */
+function isLikelySseProxyRequest(req: Request): boolean {
+  const url = new URL(req.url)
+  const path = url.pathname
+  if (path.includes('/event')) return true
+  const accept = req.headers.get('accept')?.toLowerCase() ?? ''
+  return accept.includes('text/event-stream')
+}
+
 // ── Start (only when executed directly, not when imported for testing) ──
 
 const isMainModule =
@@ -205,7 +273,15 @@ const isMainModule =
 if (isMainModule) {
   const port = Number(env('PROXY_PORT', '8080'))
   if (typeof Bun !== 'undefined') {
-    const server = Bun.serve({ fetch: app.fetch, port })
+    const server = Bun.serve({
+      port,
+      fetch(req, srv) {
+        if (isLikelySseProxyRequest(req)) {
+          srv.timeout(req, 0)
+        }
+        return app.fetch(req)
+      },
+    })
     console.log(`[bun-proxy] listening on http://localhost:${server.port}`)
     console.log(`[bun-proxy] upstream: ${OPENCODE_BASE_URL()}`)
     console.log(`[bun-proxy] workspace: ${OPENCODE_DIRECTORY()}`)
