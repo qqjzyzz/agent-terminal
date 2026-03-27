@@ -4,12 +4,12 @@ import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
 import type { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
-import { runOpencodeAgentTurn } from './opencode-agent.js'
-import type { LlmGateway } from './llm-gateway.js'
+import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
   readOpencodeConfig,
   opencodeDeleteSession,
+  opencodeCreateSession,
   opencodeGlobalHealth,
   opencodePermissionReply,
   opencodeAbortSession,
@@ -100,7 +100,7 @@ function shouldAutoTitle(title: string): boolean {
   return t === '新会话' || /^会话\s/.test(t) || t === 'CopilotKit Session'
 }
 
-export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB, llmGateway?: LlmGateway) {
+export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
   const app = new Hono<{ Variables: AppVariables }>()
   const inFlightTurns = new Map<string, TurnSlot>()
   const delegatedCopilotRuns = new Map<string, CopilotRunDelegation>()
@@ -189,9 +189,10 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     } catch {
       /* empty body */
     }
-    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
+    const cfg = readOpencodeConfig()
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     try {
-      const created = await llmGateway.createSession(title?.trim())
+      const created = await opencodeCreateSession(cfg, title?.trim())
       const session = await store.createOcSession(
         userId,
         title?.trim() || created.title || '新会话',
@@ -317,7 +318,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
 
-    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
+    if (!opencodeBackendEnabled()) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     const agentInput = content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
     const existing = inFlightTurns.get(id)
     if (existing) {
@@ -329,14 +330,14 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
     void (async () => {
       try {
-        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge, llmGateway)
+        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
         hub.publish(id, {
           event: 'message.done',
           data: {
             session_id: id,
             sandbox_id: session.sandbox_id,
             trace_id: traceId,
-            model_route: 'opencode',
+            model_route: readOpencodeConfig()?.modelRoute ?? 'opencode',
             role: 'assistant',
             content: reply,
           },
@@ -503,8 +504,9 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   app.get('/api/v1/me/sandbox', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = await store.sandboxForUser(userId)
-    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
+    const oc = opencodeBackendEnabled()
     const cfg = readOpencodeConfig()
+    if (!oc || !cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     const health = await opencodeGlobalHealth(cfg)
     return c.json({
       sandbox_id,

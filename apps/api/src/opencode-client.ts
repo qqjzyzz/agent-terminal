@@ -10,6 +10,9 @@ export type OpencodeClientConfig = {
   baseUrl: string
   directory: string
   auth?: { user: string; pass: string }
+  modelRoute: 'opencode' | 'llm-gateway'
+  serviceToken?: string
+  serviceUser?: string
 }
 
 /** Quantified defaults (docs/project/agent-terminal-development.md / TODO P1). */
@@ -153,20 +156,39 @@ export async function opencodeResilientFetch(
 }
 
 export function readOpencodeConfig(): OpencodeClientConfig | null {
-  const baseUrl = process.env.OPENCODE_BASE_URL?.trim()
+  const gatewayBaseUrl = process.env.LLM_GATEWAY_BASE_URL?.trim()
+  const baseUrl = gatewayBaseUrl || process.env.OPENCODE_BASE_URL?.trim()
   const directory = process.env.OPENCODE_DIRECTORY?.trim()
   if (!baseUrl || !directory) return null
-  // Keep backward compatibility with older env names in local setups.
-  const user = process.env.OPENCODE_SERVER_USERNAME?.trim() || process.env.OPENCODE_BASIC_USER?.trim()
-  const pass = process.env.OPENCODE_SERVER_PASSWORD?.trim() || process.env.OPENCODE_BASIC_PASS?.trim()
+  const user =
+    (gatewayBaseUrl ? process.env.LLM_GATEWAY_BASIC_USER?.trim() : undefined) ||
+    process.env.OPENCODE_SERVER_USERNAME?.trim() ||
+    process.env.OPENCODE_BASIC_USER?.trim()
+  const pass =
+    (gatewayBaseUrl ? process.env.LLM_GATEWAY_BASIC_PASS?.trim() : undefined) ||
+    process.env.OPENCODE_SERVER_PASSWORD?.trim() ||
+    process.env.OPENCODE_BASIC_PASS?.trim()
   const auth = user && pass !== undefined ? { user, pass } : undefined
-  return { baseUrl: baseUrl.replace(/\/$/, ''), directory, auth }
+  const serviceToken = process.env.INTERNAL_SERVICE_TOKEN?.trim() || undefined
+  const serviceUser = process.env.OPENCODE_SERVICE_USER?.trim() || 'api'
+  return {
+    baseUrl: baseUrl.replace(/\/$/, ''),
+    directory,
+    auth,
+    modelRoute: gatewayBaseUrl ? 'llm-gateway' : 'opencode',
+    serviceToken,
+    serviceUser,
+  }
 }
 
 function baseHeaders(cfg: OpencodeClientConfig, extra?: Record<string, string>, json = true): HeadersInit {
   const h = new Headers(extra)
   if (json) h.set('Content-Type', 'application/json')
   h.set('x-opencode-directory', cfg.directory)
+  if (cfg.serviceToken) {
+    h.set('X-Service-Token', cfg.serviceToken)
+    h.set('X-Service-User', cfg.serviceUser || 'api')
+  }
   if (cfg.auth) {
     const token = Buffer.from(`${cfg.auth.user}:${cfg.auth.pass}`, 'utf8').toString('base64')
     h.set('Authorization', `Basic ${token}`)

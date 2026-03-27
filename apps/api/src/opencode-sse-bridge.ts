@@ -76,6 +76,10 @@ export class OpencodeSseBridge {
       Accept: 'text/event-stream',
       'x-opencode-directory': this.cfg.directory,
     }
+    if (this.cfg.serviceToken) {
+      headers['X-Service-Token'] = this.cfg.serviceToken
+      headers['X-Service-User'] = this.cfg.serviceUser || 'api'
+    }
     if (this.cfg.auth) {
       const token = Buffer.from(`${this.cfg.auth.user}:${this.cfg.auth.pass}`, 'utf8').toString('base64')
       headers['Authorization'] = `Basic ${token}`
@@ -155,7 +159,7 @@ export class OpencodeSseBridge {
       session_id: mapping.terminalSessionId,
       sandbox_id: mapping.sandboxId,
       trace_id: mapping.traceId,
-      model_route: 'opencode',
+      model_route: this.cfg.modelRoute,
     }
 
     switch (event.type) {

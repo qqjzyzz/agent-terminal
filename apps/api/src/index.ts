@@ -15,13 +15,13 @@ import { createApp } from './app.js'
 import { SessionStore } from './store.js'
 import { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
-import { InMemoryEventBus } from './event-bus.js'
+import type { SessionEventBus } from './session-event-bus.js'
+import { SqliteSessionEventBus } from './session-event-bus.js'
 import { SkillRegistry } from './skill-registry.js'
 import { SkillsService } from './skills-service.js'
 import { McpRegistry } from './mcp-registry.js'
 import { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
 import { readOpencodeConfig } from './opencode-client.js'
-import { OpenCodeLlmGateway } from './llm-gateway.js'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SandboxManager } from './sandbox-binding.js'
 import { createSandboxProvider, currentProviderType } from './sandbox-provider-factory.js'
@@ -87,9 +87,19 @@ const sandboxManager = new SandboxManager({ persistPath: sandboxPersist, provide
 await sandboxManager.hydrate()
 store.setSandboxManager(sandboxManager)
 
-// EventBus: swap InMemoryEventBus for RedisEventBus/NatsEventBus when scaling horizontally.
-const eventBus = new InMemoryEventBus()
-const hub = new SessionSseHub(eventBus)
+const sseBusMode = process.env.SSE_BUS_MODE?.trim().toLowerCase() || 'memory'
+let sseBus: SessionEventBus | null = null
+if (sseBusMode === 'sqlite') {
+  if (!db) {
+    console.warn('[sse-bus] SSE_BUS_MODE=sqlite requires DB_PATH; fallback to memory')
+  } else {
+    const pollMs = Number(process.env.SSE_BUS_POLL_MS) || 200
+    const ttlMs = Number(process.env.SSE_BUS_TTL_MS) || 60_000
+    sseBus = new SqliteSessionEventBus(db, { pollMs, ttlMs })
+  }
+}
+
+const hub = new SessionSseHub(sseBus)
 const sseBridge = ocCfg ? new OpencodeSseBridge(ocCfg, hub) : null
 sseBridge?.start()
 
@@ -103,13 +113,9 @@ const skills = new SkillsService(
   sandboxProxyBaseUrl,
   serviceToken,
 )
-
-// LLM Gateway: swap OpenCodeLlmGateway for DirectLlmGateway / RoutingLlmGateway when needed.
-const llmGateway = new OpenCodeLlmGateway(ocCfg)
-
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
-}, sandboxManager, db ?? undefined, llmGateway)
+}, sandboxManager, db ?? undefined)
 
 if (ocCfg) {
   const ocHost = new URL(ocCfg.baseUrl).hostname
@@ -124,19 +130,21 @@ if (ocCfg) {
 
 const port = Number(process.env.PORT) || 3000
 serve({ fetch: app.fetch, port }, (info) => {
-  const ocUrl = process.env.OPENCODE_BASE_URL?.trim()
+  const ocUrl = ocCfg?.baseUrl
   const ocDir = process.env.OPENCODE_DIRECTORY?.trim()
   console.log(`api listening on http://localhost:${info.port}`)
   console.log(`sandbox provider: ${currentProviderType()}`)
   console.log(`persistence: ${db ? `sqlite (${dbPath})` : 'json/memory'}`)
+  console.log(`sse bus: ${sseBus ? sseBusMode : 'memory'}`)
   console.log(`skills catalog: ${catalogRoot ?? '(none)'}`)
   console.log(`skills marketplace: ${marketplaceUrl || '(disabled)'}`)
   console.log(`cors origins: ${process.env.CORS_ALLOWED_ORIGINS?.trim() || '(default: localhost:5173)'}`)
   if (ocUrl && ocDir) {
-    console.log(`opencode proxy: ${ocUrl} (directory: ${ocDir})`)
+    console.log(`model route: ${ocCfg?.modelRoute}`)
+    console.log(`opencode upstream: ${ocUrl} (directory: ${ocDir})`)
     console.log(`opencode SSE bridge: ${sseBridge ? 'active' : 'disabled'}`)
   } else {
-    console.log('opencode proxy: required (set OPENCODE_BASE_URL + OPENCODE_DIRECTORY)')
+    console.log('opencode proxy: required (set OPENCODE_BASE_URL or LLM_GATEWAY_BASE_URL, plus OPENCODE_DIRECTORY)')
   }
   console.log(`sandbox proxy: ${sandboxProxyBaseUrl ?? '(disabled)'}`)
 })

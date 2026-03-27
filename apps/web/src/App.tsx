@@ -74,11 +74,13 @@ export function App() {
     activeIdRef.current = activeId
   }, [activeId])
 
-  const refreshSessions = useCallback(async () => {
+  const refreshSessions = useCallback(async (options?: { silent?: boolean }) => {
     const r = await fetch(apiUrl('/api/v1/sessions'), { headers: apiHeaders() })
     if (!r.ok) {
-      setSessions([])
-      setStatus(`会话列表加载失败: ${await parseApiError(r)}`)
+      if (!options?.silent) {
+        setSessions([])
+        setStatus(`会话列表加载失败: ${await parseApiError(r)}`)
+      }
       return
     }
     const j = (await r.json()) as { sessions: SessionRow[] }
@@ -149,6 +151,15 @@ export function App() {
     void refreshSessions()
     void refreshSkills()
   }, [refreshSessions, refreshSkills])
+
+  useEffect(() => {
+    if (chatMode !== 'copilotkit') return
+    // CopilotKit may lazily create a session on first turn; poll sidebar list silently.
+    const timer = window.setInterval(() => {
+      void refreshSessions({ silent: true })
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [chatMode, refreshSessions])
 
   useEffect(() => {
     if (!activeId) return

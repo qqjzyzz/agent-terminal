@@ -454,10 +454,10 @@ describe('M1 API', () => {
       search: vi.fn(async () => ({
         results: [
           {
-            slug: 'git-commit-helper',
+            slug: 'demo-skill',
             owner: 'acme',
-            name: 'Git Commit Helper',
-            description: 'Conventional Commits helper',
+            name: 'Demo',
+            description: 'test',
             source_repo: 'acme/skills',
             total_installs: 1,
           },
@@ -477,7 +477,7 @@ describe('M1 API', () => {
     expect(res.status).toBe(200)
     const body = (await res.json()) as { results: { slug: string }[]; marketplace: { contacted: boolean } }
     expect(body.results).toHaveLength(1)
-    expect(body.results[0].slug).toBe('git-commit-helper')
+    expect(body.results[0].slug).toBe('demo-skill')
     expect(body.marketplace.contacted).toBe(true)
   })
 

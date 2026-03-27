@@ -8,6 +8,15 @@ import { opencodeReloadSkills } from './opencode-client.js'
 
 export type CatalogSkill = { skill_ref: string; name: string; description: string }
 
+function sanitizeSkillRef(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const safe = path.basename(trimmed)
+  if (!safe || safe === '.' || safe === '..' || safe !== trimmed) return null
+  if (!/^[a-zA-Z0-9._-]+$/.test(safe)) return null
+  return safe
+}
+
 /**
  * Catalog from controlled source root (`SKILLS_GIT_BASE` in API env).
  * When `opencodeWorkspaceDir` is set, install/sync write under
@@ -24,10 +33,19 @@ export class SkillsService {
     private opencodeWorkspaceDir: string | null = null,
     private marketplace: MarketplaceClient | null = null,
     private opencodeCfg: OpencodeClientConfig | null = null,
+    private skillsProxyBaseUrl: string | null = null,
+    private serviceToken: string | null = null,
   ) {}
 
   /** Writes `AGENTS.md` at workspace root when OpenCode directory is configured (dev doc §4.3). */
   private async persistAgentsMd(sandboxId: string): Promise<void> {
+    if (this.skillsProxyBaseUrl) {
+      await this.proxyJson('/skill/agents-md', {
+        method: 'PUT',
+        body: JSON.stringify({ content: this.registry.agentsMdFor(sandboxId) }),
+      }).catch(() => {})
+      return
+    }
     if (!this.opencodeWorkspaceDir) return
     const body = this.registry.agentsMdFor(sandboxId)
     const p = path.join(this.opencodeWorkspaceDir, 'AGENTS.md')
@@ -36,13 +54,83 @@ export class SkillsService {
 
   /** Best-effort: OpenCode caches skills; refresh after disk writes under OPENCODE_DIRECTORY. */
   private async notifyOpencodeSkillsReload(): Promise<void> {
-    if (!this.opencodeCfg || !this.opencodeWorkspaceDir) return
+    if (!this.opencodeCfg) return
     try {
       await opencodeReloadSkills(this.opencodeCfg)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       console.warn(`[skills] opencode skill reload failed: ${msg}`)
     }
+  }
+
+  private proxyEnabled(): boolean {
+    return Boolean(this.skillsProxyBaseUrl)
+  }
+
+  private proxyUrl(pathname: string): string {
+    const base = (this.skillsProxyBaseUrl ?? '').replace(/\/$/, '')
+    const p = pathname.startsWith('/') ? pathname : `/${pathname}`
+    return `${base}${p}`
+  }
+
+  private async proxyJson(pathname: string, init: RequestInit = {}): Promise<unknown> {
+    if (!this.proxyEnabled()) throw new Error('skills proxy not configured')
+    const headers = new Headers(init.headers)
+    if (!headers.has('Content-Type') && init.body) headers.set('Content-Type', 'application/json')
+    if (this.serviceToken) headers.set('X-Service-Token', this.serviceToken)
+    const res = await fetch(this.proxyUrl(pathname), { ...init, headers })
+    const text = await res.text()
+    if (!res.ok) throw new Error(`skills proxy ${pathname} ${res.status}: ${text.slice(0, 300)}`)
+    if (!text) return null
+    try {
+      return JSON.parse(text)
+    } catch {
+      return null
+    }
+  }
+
+  private async collectFiles(rootDir: string): Promise<Record<string, string>> {
+    const files: Record<string, string> = {}
+    const walk = async (absDir: string, relBase = ''): Promise<void> => {
+      const entries = await fs.readdir(absDir, { withFileTypes: true })
+      for (const ent of entries) {
+        const abs = path.join(absDir, ent.name)
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name
+        if (ent.isDirectory()) {
+          await walk(abs, rel)
+          continue
+        }
+        if (!ent.isFile()) continue
+        const content = await fs.readFile(abs, 'utf8').catch(() => '')
+        files[rel] = content
+      }
+    }
+    await walk(rootDir)
+    return files
+  }
+
+  private async syncInstalledFromProxy(sandboxId: string): Promise<void> {
+    const listPayload = (await this.proxyJson('/skill/list')) as { skills?: Array<{ name?: string }> } | null
+    const list = Array.isArray(listPayload?.skills) ? listPayload.skills : []
+    const now = new Date().toISOString()
+    const rows: InstalledSkill[] = []
+    for (const item of list) {
+      const ref = typeof item.name === 'string' ? item.name : ''
+      if (!ref) continue
+      const detail = (await this.proxyJson(`/skill/${encodeURIComponent(ref)}`)) as { skill_md?: string } | null
+      const raw = typeof detail?.skill_md === 'string' ? detail.skill_md : ''
+      const name = parseFrontmatter(raw, 'name') ?? ref
+      rows.push({
+        skill_id: ref,
+        name,
+        source_ref: ref,
+        installed_at: now,
+        last_synced_at: now,
+        version: `0.0.${Math.floor(Date.now() / 1000) % 100000}`,
+      })
+    }
+    rows.sort((a, b) => a.source_ref.localeCompare(b.source_ref))
+    this.registry.setAllForSandbox(sandboxId, rows)
   }
 
   /** List local catalog skills (from SKILLS_GIT_BASE). */
@@ -119,7 +207,7 @@ export class SkillsService {
     skillRef: string,
     opts?: { source?: 'local' | 'marketplace'; owner?: string; source_repo?: string },
   ): Promise<{ skill: InstalledSkill; agents_md: string } | { error: string }> {
-    const ref = skillRef.trim()
+    const ref = sanitizeSkillRef(skillRef)
     if (!ref) return { error: 'skill_ref required' }
     const source = opts?.source ?? 'local'
 
@@ -139,6 +227,21 @@ export class SkillsService {
     const raw = await fs.readFile(mdPath, 'utf8').catch(() => '')
     if (!raw.trim()) return { error: 'SKILL.md missing or unreadable' }
     const name = parseFrontmatter(raw, 'name') ?? ref
+
+    if (this.proxyEnabled()) {
+      const files = await this.collectFiles(srcDir)
+      if (!files['SKILL.md']) return { error: 'SKILL.md missing or unreadable' }
+      await this.proxyJson('/skill/upload', {
+        method: 'POST',
+        body: JSON.stringify({ skill_ref: ref, files }),
+      })
+      await this.syncInstalledFromProxy(sandboxId)
+      const skill = this.registry.list(sandboxId).find((s) => s.source_ref === ref)
+      if (!skill) return { error: 'install upload failed' }
+      await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
+      return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
 
     if (this.opencodeWorkspaceDir) {
       const dest = path.join(this.opencodeWorkspaceDir, '.claude/skills', ref)
@@ -172,6 +275,26 @@ export class SkillsService {
       ? path.join(this.opencodeWorkspaceDir, '.claude/skills', slug)
       : null
 
+    if (this.proxyEnabled() && !destRoot) {
+      const detail = await this.marketplace.getSkillDetail(owner, slug)
+      if (!detail?.skill_md_raw) return { error: 'could not fetch skill from marketplace' }
+      await this.proxyJson('/skill/upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          skill_ref: slug,
+          files: {
+            'SKILL.md': detail.skill_md_raw,
+          },
+        }),
+      })
+      await this.syncInstalledFromProxy(sandboxId)
+      const skill = this.registry.list(sandboxId).find((s) => s.source_ref === slug)
+      if (!skill) return { error: 'marketplace install: sync failed after upload' }
+      await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
+      return { skill, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
+
     if (!destRoot) {
       const detail = await this.marketplace.getSkillDetail(owner, slug)
       if (!detail?.skill_md_raw) return { error: 'could not fetch skill from marketplace' }
@@ -197,11 +320,25 @@ export class SkillsService {
   }
 
   async uninstall(sandboxId: string, skillId: string): Promise<{ ok: boolean; agents_md: string }> {
+    if (this.proxyEnabled()) {
+      const list = this.registry.list(sandboxId)
+      const row = list.find((s) => s.skill_id === skillId)
+      const dirName = row?.source_ref ?? skillId
+      const cleanRef = sanitizeSkillRef(dirName.replace(/^marketplace:.*\//, ''))
+      if (!cleanRef) return { ok: false, agents_md: this.registry.agentsMdFor(sandboxId) }
+      await this.proxyJson(`/skill/${encodeURIComponent(cleanRef)}`, { method: 'DELETE' }).catch(() => null)
+      await this.syncInstalledFromProxy(sandboxId)
+      await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
+      return { ok: true, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
+
     if (this.opencodeWorkspaceDir) {
       const list = this.registry.list(sandboxId)
       const row = list.find((s) => s.skill_id === skillId)
       const dirName = row?.source_ref ?? skillId
-      const cleanRef = dirName.replace(/^marketplace:.*\//, '')
+      const cleanRef = sanitizeSkillRef(dirName.replace(/^marketplace:.*\//, ''))
+      if (!cleanRef) return { ok: false, agents_md: this.registry.agentsMdFor(sandboxId) }
       const dir = path.join(this.opencodeWorkspaceDir, '.claude/skills', cleanRef)
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
       await this.syncInstalledFromWorkspace(sandboxId)
@@ -214,6 +351,14 @@ export class SkillsService {
   }
 
   async sync(sandboxId: string): Promise<{ count: number; agents_md: string }> {
+    if (this.proxyEnabled()) {
+      await this.syncInstalledFromProxy(sandboxId)
+      await this.persistAgentsMd(sandboxId)
+      await this.notifyOpencodeSkillsReload()
+      const count = this.registry.list(sandboxId).length
+      return { count, agents_md: this.registry.agentsMdFor(sandboxId) }
+    }
+
     if (this.opencodeWorkspaceDir) {
       await this.syncInstalledFromWorkspace(sandboxId)
       await this.persistAgentsMd(sandboxId)
@@ -226,7 +371,8 @@ export class SkillsService {
   }
 
   async listInstalled(sandboxId: string): Promise<InstalledSkill[]> {
-    if (this.opencodeWorkspaceDir) await this.syncInstalledFromWorkspace(sandboxId)
+    if (this.proxyEnabled()) await this.syncInstalledFromProxy(sandboxId)
+    else if (this.opencodeWorkspaceDir) await this.syncInstalledFromWorkspace(sandboxId)
     return this.registry.list(sandboxId)
   }
 

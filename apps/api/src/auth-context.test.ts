@@ -52,6 +52,12 @@ describe('auth-context', () => {
       vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'short')
       expect(validateServiceToken('much-longer-token')).toBe(false)
     })
+
+    it('throws when token is missing in production', () => {
+      vi.stubEnv('INTERNAL_SERVICE_TOKEN', '')
+      vi.stubEnv('NODE_ENV', 'production')
+      expect(() => ensureServiceToken()).toThrow('INTERNAL_SERVICE_TOKEN is required')
+    })
   })
 
   describe('authTrustJwtSubFromEnv', () => {
@@ -72,6 +78,13 @@ describe('auth-context', () => {
 
     it('returns false for other values', () => {
       vi.stubEnv('AUTH_DEV_JWT_SUB', 'false')
+      expect(authTrustJwtSubFromEnv()).toBe(false)
+    })
+
+    it('returns false in production without explicit override', () => {
+      vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+      vi.stubEnv('NODE_ENV', 'production')
+      vi.stubEnv('ALLOW_UNSAFE_AUTH_IN_PROD', '')
       expect(authTrustJwtSubFromEnv()).toBe(false)
     })
   })

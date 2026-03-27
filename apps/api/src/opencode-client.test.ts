@@ -4,14 +4,16 @@ import {
   opencodeJson,
   opencodeReloadSkills,
   opencodeResilientFetch,
+  readOpencodeConfig,
   resetOpencodeResilienceState,
 } from './opencode-client.js'
 
-const cfg = { baseUrl: 'http://opencode.test', directory: '/workspace' }
+const cfg = { baseUrl: 'http://opencode.test', directory: '/workspace', modelRoute: 'opencode' as const }
 
 describe('opencode-client resilience', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
     vi.useRealTimers()
     resetOpencodeResilienceState()
   })
@@ -87,12 +89,45 @@ describe('opencode-client resilience', () => {
   it('opencodeReloadSkills POSTs /skill/reload with directory header', async () => {
     const fetchMock = vi.fn(async () => new Response('[]', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await opencodeReloadSkills(cfg)
+    await opencodeReloadSkills({
+      ...cfg,
+      serviceToken: 'svc-token-1',
+      serviceUser: 'api-test',
+    })
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(url).toContain('/skill/reload')
     expect(init.method).toBe('POST')
     const h = new Headers(init.headers as HeadersInit)
     expect(h.get('x-opencode-directory')).toBe('/workspace')
+    expect(h.get('x-service-token')).toBe('svc-token-1')
+    expect(h.get('x-service-user')).toBe('api-test')
+  })
+
+  it('readOpencodeConfig prefers LLM gateway when configured', () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local/opencode')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/workspace')
+    vi.stubEnv('LLM_GATEWAY_BASE_URL', 'http://gateway.local/opencode')
+    vi.stubEnv('LLM_GATEWAY_BASIC_USER', 'gw-user')
+    vi.stubEnv('LLM_GATEWAY_BASIC_PASS', 'gw-pass')
+
+    const resolved = readOpencodeConfig()
+    expect(resolved).not.toBeNull()
+    expect(resolved!.baseUrl).toBe('http://gateway.local/opencode')
+    expect(resolved!.modelRoute).toBe('llm-gateway')
+    expect(resolved!.auth).toEqual({ user: 'gw-user', pass: 'gw-pass' })
+  })
+
+  it('readOpencodeConfig falls back to OpenCode config when gateway is absent', () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local/opencode')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/workspace')
+    vi.stubEnv('OPENCODE_BASIC_USER', 'oc-user')
+    vi.stubEnv('OPENCODE_BASIC_PASS', 'oc-pass')
+
+    const resolved = readOpencodeConfig()
+    expect(resolved).not.toBeNull()
+    expect(resolved!.baseUrl).toBe('http://opencode.local/opencode')
+    expect(resolved!.modelRoute).toBe('opencode')
+    expect(resolved!.auth).toEqual({ user: 'oc-user', pass: 'oc-pass' })
   })
 })

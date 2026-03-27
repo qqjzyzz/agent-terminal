@@ -299,4 +299,41 @@ describe('agui-adapter', () => {
     expect(types).toContain('RUN_ERROR')
     expect(writer.closed).toBe(true)
   })
+
+  it('auto-updates session title for CopilotChat default title', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/message')) {
+        return new Response(
+          JSON.stringify({ parts: [{ type: 'text', text: 'done' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }))
+
+    const store = new SessionStore()
+    await store.createOcSession('user1', 'CopilotKit Session', 'oc-copilot-1', Date.now(), 'thread-copilot-1')
+    const hub = new SessionSseHub()
+    const writer = mockWriter()
+
+    await handleAgUiRequest(
+      {
+        threadId: 'thread-copilot-1',
+        runId: 'r-copilot-1',
+        messages: [{ id: 'm1', role: 'user', content: '帮我整理今天晨会的待办事项' }],
+      },
+      writer,
+      store,
+      hub,
+      null,
+      'user1',
+    )
+
+    const session = store.getSession('thread-copilot-1', 'user1')
+    expect(session?.title).toBe('帮我整理今天晨会的待办事项')
+  })
 })

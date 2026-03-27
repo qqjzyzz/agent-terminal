@@ -1,0 +1,18 @@
+---
+description: Enforce project-local skill sources only
+alwaysApply: true
+---
+
+# Skill Source Isolation
+
+Use only skills located inside this repository:
+- `.cursor/skills/`
+- `.claude/skills/`
+- `.agents/skills/`
+- `.agent/skills/`
+
+Do not use or prioritize user-level/global skills from home directories (for example, `~/.agents/skills/`).
+
+If a needed skill exists only globally, first install/sync it into this repository, then use that local copy.
+
+When same-name skills exist in both global and project-local locations, always select the project-local one.

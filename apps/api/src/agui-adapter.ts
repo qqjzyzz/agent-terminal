@@ -8,7 +8,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import type { SessionStore } from './store.js'
 import type { SessionSseHub } from './hub.js'
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
@@ -28,6 +27,19 @@ interface RunAgentInput {
   forwardedProps?: Record<string, unknown>
 }
 
+type AguiSessionStore = {
+  getSession: (sessionId: string, userId: string) => { session_id: string; opencode_session_id?: string; title?: string } | undefined
+  createOcSession: (
+    userId: string,
+    title: string,
+    opencodeId: string,
+    createdMs?: number,
+    terminalSessionId?: string,
+  ) => Promise<unknown>
+  sandboxForUser: (userId: string) => Promise<string>
+  updateSessionTitle: (sessionId: string, userId: string, title: string) => boolean
+}
+
 type SseWriter = {
   write: (data: string) => void | Promise<void>
   close: () => void
@@ -37,6 +49,28 @@ function sseEvent(type: string, payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify({ type, ...payload })}\n\n`
 }
 
+const TITLE_MAX_LEN = 40
+
+function shouldAutoTitle(title: string | undefined): boolean {
+  const t = title?.trim()
+  if (!t) return true
+  return t === '新会话' || t === 'CopilotKit Session' || /^会话\s/.test(t)
+}
+
+function generateSessionTitle(userMessage: string): string {
+  const src = userMessage.trim()
+  if (!src) return '新会话'
+  const cleaned = src
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`[^`]+`/g, '')
+    .replace(/\[perm\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return '新会话'
+  if (cleaned.length <= TITLE_MAX_LEN) return cleaned
+  return `${cleaned.slice(0, TITLE_MAX_LEN).trim()}…`
+}
+
 /**
  * Handle an AG-UI protocol request — POST body is RunAgentInput,
  * response is an SSE stream of AG-UI events.
@@ -44,7 +78,7 @@ function sseEvent(type: string, payload: Record<string, unknown>): string {
 export async function handleAgUiRequest(
   input: RunAgentInput,
   writer: SseWriter,
-  store: SessionStore,
+  store: AguiSessionStore,
   hub: SessionSseHub,
   sseBridge: OpencodeSseBridge | null,
   userId: string,
@@ -78,12 +112,14 @@ export async function handleAgUiRequest(
   try {
     // Resolve or create an OpenCode session from the AG-UI threadId.
     let ocSessionId: string
+    let sessionTitle = 'CopilotKit Session'
     const existing = store.getSession(threadId, userId)
     if (existing) {
       ocSessionId = existing.opencode_session_id || existing.session_id
+      sessionTitle = existing.title || sessionTitle
     } else {
       const created = await opencodeCreateSession(cfg, 'CopilotKit Session')
-      await store.createOcSession(userId, 'CopilotKit Session', created.id, undefined)
+      await store.createOcSession(userId, 'CopilotKit Session', created.id, undefined, threadId)
       ocSessionId = created.id
     }
 
@@ -149,6 +185,17 @@ export async function handleAgUiRequest(
 
     // OpenCode may emit tool.start before HTTP returns; tool.end can arrive late or never on this hub.
     flushOpenToolCalls()
+
+    if (shouldAutoTitle(sessionTitle)) {
+      const autoTitle = generateSessionTitle(lastUserMsg.content)
+      const ok = store.updateSessionTitle(threadId, userId, autoTitle)
+      if (ok) {
+        hub.publish(threadId, {
+          event: 'session.title_updated',
+          data: { session_id: threadId, title: autoTitle },
+        })
+      }
+    }
 
     writer.write(sseEvent('TEXT_MESSAGE_END', { messageId }))
     writer.write(sseEvent('RUN_FINISHED', { threadId, runId }))

@@ -1,23 +1,30 @@
 import type { SessionSseHub } from './hub.js'
 import type { SessionStore } from './store.js'
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
-import type { LlmGateway } from './llm-gateway.js'
-import type { OpenCodeLlmGateway } from './llm-gateway.js'
+import {
+  opencodeCreateSession,
+  opencodeSendMessage,
+  readOpencodeConfig,
+  type OpencodeClientConfig,
+} from './opencode-client.js'
 import { extractOpencodeText } from './opencode-message-utils.js'
 
-function auditBase(sessionId: string, sandboxId: string, traceId: string, route: string) {
+function auditBase(sessionId: string, sandboxId: string, traceId: string) {
   return {
     session_id: sessionId,
     sandbox_id: sandboxId,
     trace_id: traceId,
-    model_route: route,
   }
+}
+
+export function opencodeBackendEnabled(): boolean {
+  return readOpencodeConfig() !== null
 }
 
 const ocLocks = new Map<string, Promise<string>>()
 
 async function resolveOcSessionId(
-  gateway: LlmGateway,
+  cfg: OpencodeClientConfig,
   store: SessionStore,
   terminalSessionId: string,
   userId: string,
@@ -32,7 +39,7 @@ async function resolveOcSessionId(
   if (!p) {
     p = (async () => {
       try {
-        const created = await gateway.createSession(title)
+        const created = await opencodeCreateSession(cfg, title)
         store.setOpencodeSessionId(terminalSessionId, userId, created.id)
         return created.id
       } finally {
@@ -49,10 +56,10 @@ function extractAssistantText(body: unknown): string {
 }
 
 /**
- * Calls the LLM gateway to run an agent turn. Real-time streaming is handled by
+ * Calls OpenCode message endpoint. Real-time streaming is handled by
  * OpencodeSseBridge subscribing to `GET /event` — no more fake chunking.
  *
- * The blocking call still returns the final message body which we use as
+ * The blocking POST still returns the final message body which we use as
  * a fallback and for the return value.
  */
 export async function runOpencodeAgentTurn(
@@ -64,13 +71,14 @@ export async function runOpencodeAgentTurn(
   traceId: string,
   sandboxId: string,
   sseBridge: OpencodeSseBridge | null,
-  gateway?: LlmGateway,
 ): Promise<string> {
-  if (gateway && !gateway.enabled()) throw new Error('LLM gateway not configured')
-  if (!gateway) throw new Error('LLM gateway not provided')
+  const cfg = readOpencodeConfig()
+  if (!cfg) throw new Error('opencode config missing')
 
-  const route = gateway.route
-  const base = auditBase(terminalSessionId, sandboxId, traceId, route)
+  const base = {
+    ...auditBase(terminalSessionId, sandboxId, traceId),
+    model_route: cfg.modelRoute,
+  }
   const session = store.getSession(terminalSessionId, userId)
   if (!session) throw new Error('session_not_found')
 
@@ -82,15 +90,18 @@ export async function runOpencodeAgentTurn(
   let reply = ''
   let ocId: string | undefined
   try {
-    ocId = await resolveOcSessionId(gateway, store, terminalSessionId, userId, session.title)
+    ocId = await resolveOcSessionId(cfg, store, terminalSessionId, userId, session.title)
 
+    // Register session mapping so the SSE bridge routes events to our hub.
     sseBridge?.trackSession(ocId, { terminalSessionId, sandboxId, traceId })
 
     let body: unknown
     try {
-      const result = await gateway.sendMessage(ocId, userText)
-      body = result.body
+      body = await opencodeSendMessage(cfg, ocId, userText)
     } finally {
+      // Untrack after the blocking call completes — the bridge has already
+      // forwarded all real-time deltas by this point.
+      // Delay untrack slightly to catch any trailing events.
       if (ocId) {
         setTimeout(() => sseBridge?.untrackSession(ocId!), 2_000)
       }

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { app } from './index.js'
 
 beforeEach(() => {
@@ -93,6 +96,37 @@ describe('skill routes', () => {
       body: 'not json',
     })
     expect(res.status).toBe(400)
+  })
+
+  it('supports nested files and AGENTS.md management', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'proxy-skill-'))
+    vi.stubEnv('OPENCODE_DIRECTORY', dir)
+    const upload = await app.request('/skill/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        skill_ref: 'demo',
+        files: {
+          'SKILL.md': 'name: demo\n',
+          'steps/step-1.md': '# step',
+        },
+      }),
+    })
+    expect(upload.status).toBe(201)
+
+    const detail = await app.request('/skill/demo')
+    expect(detail.status).toBe(200)
+    const body = await detail.json()
+    expect(body.skill_md).toContain('name: demo')
+
+    const putAgents = await app.request('/skill/agents-md', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '# AGENTS\n' }),
+    })
+    expect(putAgents.status).toBe(200)
+    const file = await readFile(join(dir, 'AGENTS.md'), 'utf8')
+    expect(file).toBe('# AGENTS\n')
   })
 })
 

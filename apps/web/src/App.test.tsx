@@ -80,10 +80,10 @@ function createFetchRouter() {
       return jsonResponse({
         results: [
           {
-            slug: 'git-commit-helper',
+            slug: 'demo-skill',
             owner: 'acme',
-            name: 'Git Commit Helper',
-            description: 'Conventional Commits messages for Chinese-friendly repos.',
+            name: 'Demo Skill',
+            description: 'A short description for testing.',
             source_repo: 'https://example.com/repo',
             total_installs: 42,
           },
@@ -222,7 +222,7 @@ describe('App user workflows (E2E-style)', () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: '搜索' }))
 
     await waitFor(() => {
-      expect(within(sidebar).getByText('Git Commit Helper')).toBeInTheDocument()
+      expect(within(sidebar).getByText('Demo Skill')).toBeInTheDocument()
     })
     expect(within(sidebar).getByRole('button', { name: '安装' })).toBeInTheDocument()
   })

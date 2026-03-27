@@ -79,7 +79,12 @@ async function verifyJwt(token: string): Promise<JWTPayload | null> {
 }
 
 export function authTrustJwtSubFromEnv(): boolean {
-  return process.env.AUTH_DEV_JWT_SUB === '1' || process.env.AUTH_DEV_JWT_SUB === 'true'
+  const enabled = process.env.AUTH_DEV_JWT_SUB === '1' || process.env.AUTH_DEV_JWT_SUB === 'true'
+  if (!enabled) return false
+  const env = process.env.NODE_ENV?.trim().toLowerCase()
+  const allowInProd = process.env.ALLOW_UNSAFE_AUTH_IN_PROD === '1' || process.env.ALLOW_UNSAFE_AUTH_IN_PROD === 'true'
+  if (env === 'production' && !allowInProd) return false
+  return true
 }
 
 function hasVerificationKeys(): boolean {
@@ -121,6 +126,11 @@ export function ensureServiceToken(): string {
   if (fromEnv) {
     _autoServiceToken = null
     return fromEnv
+  }
+  const env = process.env.NODE_ENV?.trim().toLowerCase()
+  const strict = process.env.STRICT_SERVICE_TOKEN === '1' || process.env.STRICT_SERVICE_TOKEN === 'true'
+  if (env === 'production' || strict) {
+    throw new Error('INTERNAL_SERVICE_TOKEN is required in production/strict mode')
   }
   if (!_autoServiceToken) {
     _autoServiceToken = randomUUID()

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SessionSseHub, type SsePayload } from './hub.js'
 
-const cfg = { baseUrl: 'http://opencode.test', directory: '/ws' }
+const cfg = { baseUrl: 'http://opencode.test', directory: '/ws', modelRoute: 'opencode' as const }
 
 describe('OpencodeSseBridge event mapping', () => {
   function setup() {

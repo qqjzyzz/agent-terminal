@@ -4,6 +4,16 @@ import path from 'node:path'
 const DEFAULT_MARKETPLACE_URL = 'https://agentskillhub.dev'
 const FETCH_TIMEOUT = 15_000
 
+function safePathUnder(baseDir: string, relPath: string): string | null {
+  if (!relPath || path.isAbsolute(relPath)) return null
+  const normalizedRel = relPath.replace(/\\/g, '/')
+  if (normalizedRel.includes('\0')) return null
+  const resolvedBase = path.resolve(baseDir)
+  const resolved = path.resolve(baseDir, normalizedRel)
+  const within = resolved === resolvedBase || resolved.startsWith(`${resolvedBase}${path.sep}`)
+  return within ? resolved : null
+}
+
 export interface MarketplaceSearchResult {
   slug: string
   owner: string
@@ -264,7 +274,8 @@ export class MarketplaceClient {
             const resp = await fetch(rawUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
             if (resp.ok) {
               const content = await resp.text()
-              const filePath = path.join(destDir, f.path)
+              const filePath = safePathUnder(destDir, f.path)
+              if (!filePath) continue
               await fs.mkdir(path.dirname(filePath), { recursive: true })
               await fs.writeFile(filePath, content, 'utf8')
               files.push(f.path)
