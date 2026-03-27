@@ -1,3 +1,12 @@
+/**
+ * API entry point — runs on Node.js (not Bun).
+ *
+ * Architecture note: stru.jpg labels the App Layer as "Hono + Bun" but the API
+ * depends on better-sqlite3 (native Node addon) which has no Bun equivalent.
+ * The Proxy layer (apps/proxy) runs on Bun as designed. When the persistence
+ * layer moves to a network DB (e.g. PostgreSQL), the API can be migrated to Bun.
+ */
+
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'

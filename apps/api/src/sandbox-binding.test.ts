@@ -12,14 +12,14 @@ function makeMockProvider(): SandboxProvider & { calls: string[] } {
         opencode_directory: `/tmp/sandbox/${userId}`,
       }
     },
-    async wake(sandboxId: string) {
-      calls.push(`wake:${sandboxId}`)
+    async wake(sandboxId: string, userId: string) {
+      calls.push(`wake:${sandboxId}:${userId}`)
     },
-    async hibernate(sandboxId: string) {
-      calls.push(`hibernate:${sandboxId}`)
+    async hibernate(sandboxId: string, userId: string) {
+      calls.push(`hibernate:${sandboxId}:${userId}`)
     },
-    async recycle(sandboxId: string) {
-      calls.push(`recycle:${sandboxId}`)
+    async recycle(sandboxId: string, userId: string) {
+      calls.push(`recycle:${sandboxId}:${userId}`)
     },
   }
 }
@@ -167,9 +167,9 @@ describe('SandboxManager', () => {
   it('waitForReady times out when sandbox is stuck', async () => {
     const provider: SandboxProvider = {
       create: () => new Promise(() => {}),
-      wake: async () => {},
-      hibernate: async () => {},
-      recycle: async () => {},
+      wake: async (_sid, _uid) => {},
+      hibernate: async (_sid, _uid) => {},
+      recycle: async (_sid, _uid) => {},
     }
     const mgr = new SandboxManager({ provider })
 

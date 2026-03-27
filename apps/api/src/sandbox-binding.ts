@@ -183,7 +183,7 @@ export class SandboxManager {
 
     const provision = (async () => {
       try {
-        await this.provider.wake(binding.sandbox_id)
+        await this.provider.wake(binding.sandbox_id, binding.user_id)
         binding.status = 'active'
         binding.last_active_at = new Date().toISOString()
       } catch (e) {
@@ -207,7 +207,7 @@ export class SandboxManager {
     void this.persist()
 
     try {
-      await this.provider.hibernate(binding.sandbox_id)
+      await this.provider.hibernate(binding.sandbox_id, userId)
       binding.status = 'hibernated'
     } catch (e) {
       binding.status = 'error'
@@ -226,7 +226,7 @@ export class SandboxManager {
     void this.persist()
 
     try {
-      await this.provider.recycle(binding.sandbox_id)
+      await this.provider.recycle(binding.sandbox_id, userId)
       binding.status = 'recycled'
     } catch (e) {
       binding.status = 'error'
@@ -252,9 +252,9 @@ export class SandboxManager {
 /** Interface for sandbox infrastructure providers. */
 export interface SandboxProvider {
   create(sandboxId: string, userId: string): Promise<{ opencode_base_url: string; opencode_directory: string }>
-  wake(sandboxId: string): Promise<void>
-  hibernate(sandboxId: string): Promise<void>
-  recycle(sandboxId: string): Promise<void>
+  wake(sandboxId: string, userId: string): Promise<void>
+  hibernate(sandboxId: string, userId: string): Promise<void>
+  recycle(sandboxId: string, userId: string): Promise<void>
 }
 
 /**
@@ -287,8 +287,7 @@ export class DefaultSandboxProvider implements SandboxProvider {
     return { opencode_base_url: this.baseUrl(), opencode_directory: dir }
   }
 
-  async wake(sandboxId: string) {
-    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+  async wake(_sandboxId: string, userId: string) {
     const hDir = this.hibernatedDir(userId)
     const liveDir = this.userDir(userId)
     const exists = await fs.stat(hDir).catch(() => null)
@@ -299,8 +298,7 @@ export class DefaultSandboxProvider implements SandboxProvider {
     }
   }
 
-  async hibernate(sandboxId: string) {
-    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+  async hibernate(_sandboxId: string, userId: string) {
     const liveDir = this.userDir(userId)
     const hDir = this.hibernatedDir(userId)
     const exists = await fs.stat(liveDir).catch(() => null)
@@ -310,8 +308,7 @@ export class DefaultSandboxProvider implements SandboxProvider {
     }
   }
 
-  async recycle(sandboxId: string) {
-    const userId = sandboxId.replace(/^sandbox-/, '').replace(/-[a-z0-9]+$/, '')
+  async recycle(_sandboxId: string, userId: string) {
     await fs.rm(this.userDir(userId), { recursive: true, force: true })
     await fs.rm(this.hibernatedDir(userId), { recursive: true, force: true })
   }

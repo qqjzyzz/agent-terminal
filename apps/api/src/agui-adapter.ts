@@ -16,6 +16,7 @@ import {
   opencodeCreateSession,
   opencodeSendMessage,
 } from './opencode-client.js'
+import { extractOpencodeText } from './opencode-message-utils.js'
 
 interface RunAgentInput {
   threadId: string
@@ -134,7 +135,7 @@ export async function handleAgUiRequest(
     let reply: string
     try {
       const body = await opencodeSendMessage(cfg, ocSessionId, lastUserMsg.content)
-      reply = extractText(body) || deltas.join('')
+      reply = extractOpencodeText(body) || deltas.join('')
     } finally {
       unsub()
       setTimeout(() => sseBridge?.untrackSession(ocSessionId), 2_000)
@@ -160,17 +161,3 @@ export async function handleAgUiRequest(
   writer.close()
 }
 
-function extractText(body: unknown): string {
-  if (!body || typeof body !== 'object') return ''
-  const o = body as { parts?: unknown[] }
-  if (!Array.isArray(o.parts)) return ''
-  const chunks: string[] = []
-  for (const raw of o.parts) {
-    if (!raw || typeof raw !== 'object') continue
-    const p = raw as { type?: string; text?: string; ignored?: boolean; synthetic?: boolean }
-    if (p.type === 'text' && !p.ignored && !p.synthetic && typeof p.text === 'string') {
-      chunks.push(p.text)
-    }
-  }
-  return chunks.join('')
-}

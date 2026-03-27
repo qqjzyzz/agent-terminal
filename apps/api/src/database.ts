@@ -8,6 +8,7 @@
 
 import Database from 'better-sqlite3'
 import path from 'node:path'
+import { mkdirSync } from 'node:fs'
 
 export type DB = InstanceType<typeof Database>
 
@@ -83,8 +84,7 @@ const MIGRATIONS: string[] = [
 
 export function openDatabase(filepath: string): DB {
   const dir = path.dirname(filepath)
-  const fs = require('node:fs')
-  fs.mkdirSync(dir, { recursive: true })
+  mkdirSync(dir, { recursive: true })
 
   const db = new Database(filepath)
   db.pragma('journal_mode = WAL')

@@ -92,7 +92,7 @@ export class DockerSandboxProvider implements SandboxProvider {
     }
   }
 
-  async wake(sandboxId: string): Promise<void> {
+  async wake(sandboxId: string, _userId: string): Promise<void> {
     const name = containerName(sandboxId)
     const running = await isContainerRunning(name)
     if (running) return
@@ -108,14 +108,14 @@ export class DockerSandboxProvider implements SandboxProvider {
     }
   }
 
-  async hibernate(sandboxId: string): Promise<void> {
+  async hibernate(sandboxId: string, _userId: string): Promise<void> {
     const name = containerName(sandboxId)
     const running = await isContainerRunning(name)
     if (!running) return
     await dockerExec('stop', '-t', '10', name)
   }
 
-  async recycle(sandboxId: string): Promise<void> {
+  async recycle(sandboxId: string, _userId: string): Promise<void> {
     const name = containerName(sandboxId)
     try {
       await dockerExec('rm', '-f', name)
