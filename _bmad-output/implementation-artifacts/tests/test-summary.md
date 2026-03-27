@@ -1,51 +1,44 @@
 # Test Automation Summary
 
-**Project:** test  
-**Date:** 2026-03-26  
-**Scope:** Existing automated tests plus whole-repo smoke (API test run, web production build).
-
-## Executed
-
-### API Tests (Vitest)
-
-- **Command:** `npm test` (root) → `vitest run` in `apps/api`
-- **Result:** 13 files passed, 1 file skipped; **143 passed**, **1 skipped** (144 total)
-- **Skipped:** `src/app.real-llm.test.ts` — gated by `REAL_LLM_E2E === '1'`
-
-### Web Build (smoke)
-
-- **Command:** `npm run build` in `apps/web`
-- **Result:** Success; Vite reported Node polyfill externalization warnings and large chunk warnings (non-fatal).
-
-### Proxy
-
-- **No test script** in `apps/proxy` — not executed.
-
 ## Generated Tests
 
-No new test files were added in this pass; the project already contained Vitest suites under `apps/api/src/**/*.test.ts`.
+### API Tests
 
-### API Tests (existing)
+- [x] `apps/api/src/app.test.ts` — Existing M1 Hono API coverage (sessions, auth, skills, marketplace, OpenCode mocks). No new files; suite verified passing.
 
-- [x] Multiple modules covered (app, auth, database, hub, MCP, OpenCode client/bridge, sandbox, skills, marketplace, etc.)
+### E2E / UI workflow tests (Vitest + Testing Library)
 
-### E2E Tests
+- [x] `apps/web/src/App.test.tsx` — Added **App user workflows (E2E-style)** group:
+  - Switch sidebar mode to CopilotChat and assert embedded chat mock.
+  - Create session via **新建会话**, assert composer enabled and send button ready.
+  - Send message, assert user bubble and `POST .../messages` call.
+  - Marketplace: search disabled when the query has fewer than 2 characters.
+  - Marketplace: search with valid query shows result tile and **安装** action.
 
-- [ ] Browser E2E — not present for `apps/web` (no Playwright/Cypress/Vitest browser setup)
-- [ ] Optional real-LLM integration — present but skipped unless `REAL_LLM_E2E=1`
+### Other suites
 
-## Coverage (high level)
+- [x] `apps/web/src/api-config.test.ts` — Unchanged, passing.
+- [x] `apps/proxy/src/index.test.ts` — Unchanged, passing.
 
-- **API:** Broad unit/integration coverage via existing Vitest files; real OpenCode path optional.
-- **UI:** No automated E2E coverage.
-- **Proxy:** No automated tests.
+## Coverage
+
+- **API endpoints:** Primary routes already exercised in `app.test.ts` (46 tests). Not exhaustively counted vs. total routes; focus was regression + web workflows.
+- **UI features:** Core shell (brand, empty state, marketplace field) plus five interaction workflows on `App.tsx`.
+
+## Execution
+
+- Command: `npm run test:all` (api + web + proxy).
+- Result: **186 passed**, **1 skipped** (`app.real-llm.test.ts` without `REAL_LLM_E2E`).
 
 ## Next Steps
 
-- Add Playwright (or equivalent) for critical UI flows in `apps/web`.
-- Add tests for `apps/proxy` if it remains part of the production path.
-- Run `REAL_LLM_E2E=1` in a dedicated environment with OpenCode configured.
+- Run `npm run test:e2e` in CI when real OpenCode + LLM integration is required.
+- Add Playwright (or similar) only if true browser E2E becomes a requirement; current stack uses Vitest + happy-dom.
 
-## Related
+## Checklist (bmad-qa-generate-e2e-tests)
 
-- Issue and gap tracking (Chinese): `/TEST-ISSUES.md` at repository root.
+- [x] API tests present where applicable
+- [x] UI workflow tests with semantic / scoped queries (`within` sidebar/main)
+- [x] Happy path + error-oriented UI case (short marketplace query)
+- [x] All generated tests pass under `npm run test:all`
+- [x] Summary written to this file
