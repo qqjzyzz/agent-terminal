@@ -10,7 +10,6 @@ import type { MarketplaceClient } from './marketplace-client.js'
 import { McpRegistry } from './mcp-registry.js'
 import { SandboxManager, type SandboxProvider } from './sandbox-binding.js'
 import { ensureServiceToken } from './auth-context.js'
-import { OpenCodeLlmGateway } from './llm-gateway.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const catalogPath = path.join(__dirname, '../fixtures/skills-catalog')
@@ -54,9 +53,8 @@ function makeSystem(opts?: { withSandboxMgr?: boolean; marketplace?: Marketplace
     store.setSandboxManager(sandboxMgr)
   }
 
-  const llmGateway = new OpenCodeLlmGateway()
-  const app = createApp(store, hub, skills, mcp, null, undefined, sandboxMgr, undefined, llmGateway)
-  return { store, hub, skills, mcp, app, sandboxMgr, llmGateway }
+  const app = createApp(store, hub, skills, mcp, null, undefined, sandboxMgr)
+  return { store, hub, skills, mcp, app, sandboxMgr }
 }
 
 function mockOcFetch() {
@@ -456,10 +454,10 @@ describe('M1 API', () => {
       search: vi.fn(async () => ({
         results: [
           {
-            slug: 'demo-skill',
+            slug: 'git-commit-helper',
             owner: 'acme',
-            name: 'Demo',
-            description: 'test',
+            name: 'Git Commit Helper',
+            description: 'Conventional Commits helper',
             source_repo: 'acme/skills',
             total_installs: 1,
           },
@@ -479,7 +477,7 @@ describe('M1 API', () => {
     expect(res.status).toBe(200)
     const body = (await res.json()) as { results: { slug: string }[]; marketplace: { contacted: boolean } }
     expect(body.results).toHaveLength(1)
-    expect(body.results[0].slug).toBe('demo-skill')
+    expect(body.results[0].slug).toBe('git-commit-helper')
     expect(body.marketplace.contacted).toBe(true)
   })
 
