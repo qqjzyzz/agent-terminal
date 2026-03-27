@@ -10,6 +10,7 @@ import type { MarketplaceClient } from './marketplace-client.js'
 import { McpRegistry } from './mcp-registry.js'
 import { SandboxManager, type SandboxProvider } from './sandbox-binding.js'
 import { ensureServiceToken } from './auth-context.js'
+import { OpenCodeLlmGateway } from './llm-gateway.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const catalogPath = path.join(__dirname, '../fixtures/skills-catalog')
@@ -53,8 +54,9 @@ function makeSystem(opts?: { withSandboxMgr?: boolean; marketplace?: Marketplace
     store.setSandboxManager(sandboxMgr)
   }
 
-  const app = createApp(store, hub, skills, mcp, null, undefined, sandboxMgr)
-  return { store, hub, skills, mcp, app, sandboxMgr }
+  const llmGateway = new OpenCodeLlmGateway()
+  const app = createApp(store, hub, skills, mcp, null, undefined, sandboxMgr, undefined, llmGateway)
+  return { store, hub, skills, mcp, app, sandboxMgr, llmGateway }
 }
 
 function mockOcFetch() {
@@ -719,6 +721,73 @@ describe('M1 API', () => {
 
     const s = store.getSession(session_id, 'auto-title-user')
     expect(s!.title).toBe('帮我分析一下最近的市场行情')
+  })
+
+  it('auto-generates title for CopilotKit default session title', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
+    vi.stubGlobal('fetch', mockOcFetch())
+
+    const { app, store } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('copilot-title-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'CopilotKit Session' }),
+    })
+    expect(create.status).toBe(201)
+    const { session_id } = (await create.json()) as { session_id: string }
+
+    await app.request(`/api/v1/sessions/${session_id}/messages`, {
+      method: 'POST',
+      headers: { ...hdr('copilot-title-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '帮我总结这次会议纪要的关键点' }),
+    })
+
+    await pollUntil(async () => {
+      const s = store.getSession(session_id, 'copilot-title-user')
+      return s != null && s.title !== 'CopilotKit Session'
+    })
+
+    const s = store.getSession(session_id, 'copilot-title-user')
+    expect(s!.title).toBe('帮我总结这次会议纪要的关键点')
+  })
+
+  it('uses opencode_session_id when loading messages for thread session', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })
+
+      if (url.includes('/session/ses-real-123/message') && method === 'GET') {
+        return json([
+          { info: { id: 'u-1', role: 'user', time: { created: Date.now() - 1000 } }, parts: [{ type: 'text', text: '你好' }] },
+          { info: { id: 'a-1', role: 'assistant', time: { created: Date.now() } }, parts: [{ type: 'text', text: '世界' }] },
+        ])
+      }
+      if (url.includes('/session/thread-local-1/message') && method === 'GET') {
+        return json({ error: 'should_not_use_thread_id' }, 400)
+      }
+      return json({ message: `unhandled ${method} ${url}` }, 500)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { app, store } = makeSystem()
+    await store.createOcSession('thread-user', 'CopilotKit Session', 'ses-real-123', Date.now(), 'thread-local-1')
+
+    const res = await app.request('/api/v1/sessions/thread-local-1', { headers: hdr('thread-user') })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { messages: Array<{ content: string }> }
+    expect(body.messages).toHaveLength(2)
+    expect(body.messages[1].content).toBe('世界')
   })
 
   // ─── Permission resolve ───

@@ -4,12 +4,12 @@ import { streamSSE } from 'hono/streaming'
 import { SessionStore } from './store.js'
 import type { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
-import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.js'
+import { runOpencodeAgentTurn } from './opencode-agent.js'
+import type { LlmGateway } from './llm-gateway.js'
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
   readOpencodeConfig,
   opencodeDeleteSession,
-  opencodeCreateSession,
   opencodeGlobalHealth,
   opencodePermissionReply,
   opencodeAbortSession,
@@ -95,7 +95,12 @@ export function generateSessionTitle(userMessage: string, assistantReply: string
   return result + '…'
 }
 
-export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
+function shouldAutoTitle(title: string): boolean {
+  const t = title.trim()
+  return t === '新会话' || /^会话\s/.test(t) || t === 'CopilotKit Session'
+}
+
+export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB, llmGateway?: LlmGateway) {
   const app = new Hono<{ Variables: AppVariables }>()
   const inFlightTurns = new Map<string, TurnSlot>()
   const delegatedCopilotRuns = new Map<string, CopilotRunDelegation>()
@@ -127,6 +132,10 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   })
 
   app.use('/*', async (c, next) => {
+    if (c.req.path === '/healthz' || c.req.path === '/api/v1/healthz') {
+      await next()
+      return
+    }
     // Service-to-service calls via shared secret bypass JWT.
     const serviceToken = c.req.header('X-Service-Token')
     if (serviceToken && validateServiceToken(serviceToken)) {
@@ -152,6 +161,22 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     await next()
   })
 
+  app.get('/healthz', (c) => {
+    return c.json({
+      status: 'ok',
+      ts: Date.now(),
+      trace_id: c.get('traceId'),
+    })
+  })
+
+  app.get('/api/v1/healthz', (c) => {
+    return c.json({
+      status: 'ok',
+      ts: Date.now(),
+      trace_id: c.get('traceId'),
+    })
+  })
+
   const err = (c: { json: (b: unknown, s: number) => Response; get: (k: 'traceId') => string }, status: number, code: string, message: string) =>
     c.json({ code, message, trace_id: c.get('traceId') }, status)
 
@@ -164,10 +189,9 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     } catch {
       /* empty body */
     }
-    const cfg = readOpencodeConfig()
-    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
+    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
     try {
-      const created = await opencodeCreateSession(cfg, title?.trim())
+      const created = await llmGateway.createSession(title?.trim())
       const session = await store.createOcSession(
         userId,
         title?.trim() || created.title || '新会话',
@@ -213,7 +237,8 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       const cfg = readOpencodeConfig()
       if (!cfg) return err(c, 503, 'OPENCODE_OFF', 'OpenCode not configured')
       try {
-        messages = await opencodeListSessionMessages(cfg, session.session_id)
+        const ocId = session.opencode_session_id || session.session_id
+        messages = await opencodeListSessionMessages(cfg, ocId)
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
         return err(c, 502, 'OPENCODE_MESSAGES_FAILED', msg)
@@ -266,7 +291,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     const cfg = readOpencodeConfig()
     const prev = store.getSession(id, userId)
     if (cfg && prev) {
-      const ocId = prev.message_source === 'opencode' ? prev.session_id : prev.opencode_session_id
+      const ocId = prev.opencode_session_id || prev.session_id
       if (ocId) void opencodeDeleteSession(cfg, ocId).catch(() => {})
     }
     const ok = store.softDeleteSession(id, userId)
@@ -292,7 +317,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
 
-    if (!opencodeBackendEnabled()) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
+    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
     const agentInput = content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
     const existing = inFlightTurns.get(id)
     if (existing) {
@@ -300,11 +325,11 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     }
     inFlightTurns.set(id, { traceId, startedAt: Date.now() })
 
-    const isFirstMessage = /^会话\s/.test(session.title) || session.title === '新会话'
+    const isFirstMessage = shouldAutoTitle(session.title)
 
     void (async () => {
       try {
-        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
+        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge, llmGateway)
         hub.publish(id, {
           event: 'message.done',
           data: {
@@ -412,7 +437,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
     const cfg = readOpencodeConfig()
     if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
-    const ocId = session.message_source === 'opencode' ? session.session_id : session.opencode_session_id
+    const ocId = session.opencode_session_id || session.session_id
     if (!ocId) return err(c, 409, 'NO_ACTIVE_SESSION', 'no OpenCode session to abort')
     try {
       await opencodeAbortSession(cfg, ocId)
@@ -478,9 +503,8 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   app.get('/api/v1/me/sandbox', async (c) => {
     const userId = c.get('userId')
     const sandbox_id = await store.sandboxForUser(userId)
-    const oc = opencodeBackendEnabled()
+    if (!llmGateway?.enabled()) return err(c, 503, 'LLM_GATEWAY_REQUIRED', 'LLM gateway must be configured')
     const cfg = readOpencodeConfig()
-    if (!oc || !cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     const health = await opencodeGlobalHealth(cfg)
     return c.json({
       sandbox_id,

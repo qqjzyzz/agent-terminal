@@ -1,29 +1,25 @@
-import { EventEmitter } from 'node:events'
+import { InMemoryEventBus, type EventBus, type SsePayload } from './event-bus.js'
 
-export type SsePayload = { event: string; data: Record<string, unknown> }
+export type { SsePayload } from './event-bus.js'
 
-/** Per-session fan-out for SSE (M2 mock EventBus; swap for Redis/NATS when scaling). */
+/**
+ * Per-session fan-out for SSE, backed by a pluggable EventBus.
+ *
+ * Channels are keyed by session ID. The underlying EventBus determines whether
+ * events are local-only (InMemoryEventBus) or distributed (Redis/NATS).
+ */
 export class SessionSseHub {
-  private emitters = new Map<string, EventEmitter>()
+  private bus: EventBus
 
-  private getEmitter(sessionId: string): EventEmitter {
-    let e = this.emitters.get(sessionId)
-    if (!e) {
-      e = new EventEmitter()
-      e.setMaxListeners(100)
-      this.emitters.set(sessionId, e)
-    }
-    return e
+  constructor(bus?: EventBus) {
+    this.bus = bus ?? new InMemoryEventBus()
   }
 
   subscribe(sessionId: string, listener: (p: SsePayload) => void): () => void {
-    const e = this.getEmitter(sessionId)
-    const fn = (p: SsePayload) => listener(p)
-    e.on('push', fn)
-    return () => e.off('push', fn)
+    return this.bus.subscribe(sessionId, listener)
   }
 
   publish(sessionId: string, payload: SsePayload): void {
-    this.getEmitter(sessionId).emit('push', payload)
+    this.bus.publish(sessionId, payload)
   }
 }

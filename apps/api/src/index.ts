@@ -15,11 +15,13 @@ import { createApp } from './app.js'
 import { SessionStore } from './store.js'
 import { SqliteSessionStore } from './sqlite-store.js'
 import { SessionSseHub } from './hub.js'
+import { InMemoryEventBus } from './event-bus.js'
 import { SkillRegistry } from './skill-registry.js'
 import { SkillsService } from './skills-service.js'
 import { McpRegistry } from './mcp-registry.js'
 import { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
 import { readOpencodeConfig } from './opencode-client.js'
+import { OpenCodeLlmGateway } from './llm-gateway.js'
 import { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import { SandboxManager } from './sandbox-binding.js'
 import { createSandboxProvider, currentProviderType } from './sandbox-provider-factory.js'
@@ -35,9 +37,17 @@ if (!catalogRoot && !marketplaceUrl) {
   throw new Error('SKILLS_GIT_BASE or SKILLS_MARKETPLACE_URL is required')
 }
 
-ensureServiceToken()
+const serviceToken = ensureServiceToken()
 
 const ocCfg = readOpencodeConfig()
+const sandboxProxyBaseUrl = (() => {
+  const fromEnv = process.env.SANDBOX_PROXY_BASE_URL?.trim()
+  if (fromEnv) return fromEnv
+  if (!ocCfg) return null
+  const marker = '/opencode'
+  if (!ocCfg.baseUrl.endsWith(marker)) return null
+  return ocCfg.baseUrl.slice(0, -marker.length)
+})()
 
 // ── Persistence: SQLite when DB_PATH is set, else legacy JSON ──
 const dbPath = process.env.DB_PATH?.trim()
@@ -77,15 +87,29 @@ const sandboxManager = new SandboxManager({ persistPath: sandboxPersist, provide
 await sandboxManager.hydrate()
 store.setSandboxManager(sandboxManager)
 
-const hub = new SessionSseHub()
+// EventBus: swap InMemoryEventBus for RedisEventBus/NatsEventBus when scaling horizontally.
+const eventBus = new InMemoryEventBus()
+const hub = new SessionSseHub(eventBus)
 const sseBridge = ocCfg ? new OpencodeSseBridge(ocCfg, hub) : null
 sseBridge?.start()
 
 const marketplace = marketplaceUrl ? new MarketplaceClient(marketplaceUrl) : null
-const skills = new SkillsService(new SkillRegistry(), catalogRoot, ocCfg?.directory ?? null, marketplace, ocCfg)
+const skills = new SkillsService(
+  new SkillRegistry(),
+  catalogRoot,
+  ocCfg?.directory ?? null,
+  marketplace,
+  ocCfg,
+  sandboxProxyBaseUrl,
+  serviceToken,
+)
+
+// LLM Gateway: swap OpenCodeLlmGateway for DirectLlmGateway / RoutingLlmGateway when needed.
+const llmGateway = new OpenCodeLlmGateway(ocCfg)
+
 const app = createApp(store, hub, skills, mcp, sseBridge, {
   selfBaseUrl: `http://localhost:${Number(process.env.PORT) || 3000}`,
-}, sandboxManager, db ?? undefined)
+}, sandboxManager, db ?? undefined, llmGateway)
 
 if (ocCfg) {
   const ocHost = new URL(ocCfg.baseUrl).hostname
@@ -114,4 +138,5 @@ serve({ fetch: app.fetch, port }, (info) => {
   } else {
     console.log('opencode proxy: required (set OPENCODE_BASE_URL + OPENCODE_DIRECTORY)')
   }
+  console.log(`sandbox proxy: ${sandboxProxyBaseUrl ?? '(disabled)'}`)
 })
