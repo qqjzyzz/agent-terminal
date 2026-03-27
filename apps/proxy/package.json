@@ -2,15 +2,17 @@
   "name": "proxy",
   "type": "module",
   "scripts": {
-    "dev": "bun run src/index.ts",
-    "start": "bun run src/index.ts",
+    "dev": "node --import tsx src/index.ts",
+    "start": "node --import tsx src/index.ts",
     "test": "vitest run"
   },
   "dependencies": {
+    "@hono/node-server": "^1.13.8",
     "hono": "^4.7.4"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",
+    "tsx": "^4.19.3",
     "vitest": "^3.2.4"
   }
 }
