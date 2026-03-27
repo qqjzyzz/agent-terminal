@@ -81,11 +81,22 @@ export class SessionStore {
     return session
   }
 
-  /** OpenCode: session_id is OpenCode session id; history in OpenCode DB. */
-  async createOcSession(userId: string, title: string, opencodeId: string, createdMs?: number): Promise<Session> {
+  /**
+   * OpenCode-backed session.
+   * - terminalSessionId: the app-visible id (defaults to OpenCode id)
+   * - opencodeId: backing OpenCode session id
+   */
+  async createOcSession(
+    userId: string,
+    title: string,
+    opencodeId: string,
+    createdMs?: number,
+    terminalSessionId?: string,
+  ): Promise<Session> {
     const sandbox_id = await this.sandboxForUser(userId)
+    const sessionId = terminalSessionId?.trim() || opencodeId
     const session: Session = {
-      session_id: opencodeId,
+      session_id: sessionId,
       user_id: userId,
       sandbox_id,
       title: title?.trim() || '新会话',
@@ -118,6 +129,14 @@ export class SessionStore {
     const s = this.sessions.get(sessionId)
     if (!s || s.user_id !== userId) return false
     s.deleted = true
+    void this.persist()
+    return true
+  }
+
+  updateSessionTitle(sessionId: string, userId: string, title: string): boolean {
+    const s = this.sessions.get(sessionId)
+    if (!s || s.deleted || s.user_id !== userId) return false
+    s.title = title
     void this.persist()
     return true
   }

@@ -96,6 +96,34 @@ describe('SqliteSessionStore', () => {
     expect(msgs[1].role).toBe('assistant')
   })
 
+  it('updateSessionTitle', async () => {
+    const store = makeStore()
+    const session = await store.createSession('title-user', 'old title')
+
+    const ok = store.updateSessionTitle(session.session_id, 'title-user', 'new title')
+    expect(ok).toBe(true)
+
+    const fetched = store.getSession(session.session_id, 'title-user')
+    expect(fetched!.title).toBe('new title')
+  })
+
+  it('updateSessionTitle returns false for wrong user', async () => {
+    const store = makeStore()
+    const session = await store.createSession('owner', 'my chat')
+
+    const ok = store.updateSessionTitle(session.session_id, 'intruder', 'hacked')
+    expect(ok).toBe(false)
+  })
+
+  it('updateSessionTitle returns false for deleted session', async () => {
+    const store = makeStore()
+    const session = await store.createSession('del-user', 'will delete')
+    store.softDeleteSession(session.session_id, 'del-user')
+
+    const ok = store.updateSessionTitle(session.session_id, 'del-user', 'too late')
+    expect(ok).toBe(false)
+  })
+
   it('setOpencodeSessionId', async () => {
     const store = makeStore()
     const session = await store.createSession('grace', 'chat')

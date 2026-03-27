@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CopilotChat } from '@copilotkit/react-ui'
+import { useCopilotContext } from '@copilotkit/react-core'
 import { apiHeaders, apiUrl, SSE_ACCESS_TOKEN } from './api-config.js'
 
 type SessionRow = { session_id: string; title: string; created_at: string; sandbox_id: string }
@@ -38,7 +39,9 @@ async function parseApiError(r: Response): Promise<string> {
 type ChatMode = 'custom' | 'copilotkit'
 
 export function App() {
+  const { setThreadId } = useCopilotContext()
   const [chatMode, setChatMode] = useState<ChatMode>('custom')
+  const [copilotChatKey, setCopilotChatKey] = useState(() => crypto.randomUUID())
   const [sessions, setSessions] = useState<SessionRow[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [messages, setMessages] = useState<MessageRow[]>([])
@@ -235,6 +238,18 @@ export function App() {
         }
         setStreaming('')
       })
+      es.addEventListener('session.title_updated', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as { session_id?: string; title?: string }
+          if (data.session_id && data.title) {
+            setSessions((prev) =>
+              prev.map((s) => (s.session_id === data.session_id ? { ...s, title: data.title! } : s)),
+            )
+          }
+        } catch {
+          /* ignore */
+        }
+      })
       es.addEventListener('permission.request', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as {
@@ -285,7 +300,7 @@ export function App() {
     }
   }, [activeId, loadSession])
 
-  async function createSession() {
+  async function createSession(targetMode: ChatMode = chatMode) {
     try {
       const r = await fetch(apiUrl('/api/v1/sessions'), {
         method: 'POST',
@@ -303,9 +318,15 @@ export function App() {
       }
       await refreshSessions()
       setActiveId(j.session_id)
-      setMessages([])
-      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
-      setStatus('已创建会话')
+      if (targetMode === 'copilotkit') {
+        setThreadId(j.session_id)
+        setCopilotChatKey(j.session_id)
+        setStatus('已创建会话')
+      } else {
+        setMessages([])
+        setVisibleMsgCount(MESSAGE_WINDOW_STEP)
+        setStatus('已创建会话')
+      }
     } catch {
       setStatus('创建会话失败: 网络错误')
     }
@@ -313,6 +334,12 @@ export function App() {
 
   async function selectSession(id: string) {
     setActiveId(id)
+    if (chatMode === 'copilotkit') {
+      setThreadId(id)
+      setCopilotChatKey(id)
+      setStatus('已切换会话')
+      return
+    }
     const rows = await loadSession(id)
     if (rows) setStatus('已切换会话')
   }
@@ -321,6 +348,11 @@ export function App() {
     await fetch(apiUrl(`/api/v1/sessions/${id}`), { method: 'DELETE', headers: apiHeaders() })
     if (activeId === id) {
       setActiveId(null)
+      if (chatMode === 'copilotkit') {
+        const freshThreadId = crypto.randomUUID()
+        setThreadId(freshThreadId)
+        setCopilotChatKey(freshThreadId)
+      }
       setMessages([])
       setVisibleMsgCount(MESSAGE_WINDOW_STEP)
     }
@@ -496,6 +528,10 @@ export function App() {
     setPendingPerm(null)
   }
 
+  function createCopilotConversation() {
+    void createSession('copilotkit')
+  }
+
   const isInstalled = (slug: string) => installed.some((s) => s.source_ref === slug || s.skill_id === slug)
 
   const visibleMessages = messages.slice(-visibleMsgCount)
@@ -541,33 +577,32 @@ export function App() {
             CopilotChat
           </button>
         </div>
-        {chatMode === 'custom' && (
-          <>
-            <button type="button" className="at-btn at-btn--block" onClick={() => void createSession()}>
-              新建会话
-            </button>
-            <button type="button" className="at-btn at-btn--block" onClick={() => void refreshSessions()}>
-              刷新列表
-            </button>
-          </>
-        )}
-        {chatMode === 'custom' && (
-          <ul className="at-session-list">
-            {sessions.map((s) => (
-              <li
-                key={s.session_id}
-                className={`at-session-item${s.session_id === activeId ? ' at-session-item--active' : ''}`}
-              >
-                <button type="button" className="at-session-title" onClick={() => void selectSession(s.session_id)}>
-                  {s.title}
-                </button>
-                <button type="button" className="at-btn at-btn--sm at-session-del" onClick={() => void removeSession(s.session_id)}>
-                  删除
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        <button
+          type="button"
+          className="at-btn at-btn--block"
+          onClick={() => (chatMode === 'copilotkit' ? createCopilotConversation() : void createSession())}
+        >
+          新建会话
+        </button>
+        <button type="button" className="at-btn at-btn--block" onClick={() => void refreshSessions()}>
+          刷新列表
+        </button>
+        <strong className="at-section-label">会话历史</strong>
+        <ul className="at-session-list">
+          {sessions.map((s) => (
+            <li
+              key={s.session_id}
+              className={`at-session-item${s.session_id === activeId ? ' at-session-item--active' : ''}`}
+            >
+              <button type="button" className="at-session-title" onClick={() => void selectSession(s.session_id)}>
+                {s.title}
+              </button>
+              <button type="button" className="at-btn at-btn--sm at-session-del" onClick={() => void removeSession(s.session_id)}>
+                删除
+              </button>
+            </li>
+          ))}
+        </ul>
 
         <hr className="at-hr" />
 
@@ -677,6 +712,7 @@ export function App() {
         {chatMode === 'copilotkit' ? (
           <div className="at-chat-frame">
             <CopilotChat
+              key={copilotChatKey}
               labels={{
                 title: 'Agent Terminal',
                 initial: '你好！我是 Agent Terminal 助手。有什么可以帮你的吗？',

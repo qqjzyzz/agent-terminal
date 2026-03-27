@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp } from './app.js'
+import { createApp, generateSessionTitle } from './app.js'
 import { SessionStore } from './store.js'
 import { SessionSseHub } from './hub.js'
 import { SkillRegistry } from './skill-registry.js'
@@ -89,6 +89,39 @@ function mockOcFetch() {
   })
 }
 
+function mockOcFetchWithDelayedMessage(delayMs: number) {
+  return vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    if (url.endsWith('/session') && method === 'POST') {
+      return json({ id: 'oc-s1', title: 'oc-title', time: { created: Date.now() } }, 201)
+    }
+    if (url.endsWith('/permission') && method === 'GET') {
+      return json([])
+    }
+    if (url.includes('/session/oc-s1/message') && method === 'POST') {
+      await new Promise((r) => setTimeout(r, delayMs))
+      return json({ parts: [{ type: 'text', text: 'delayed-reply' }] })
+    }
+    if (url.includes('/session/oc-s1/message') && method === 'GET') {
+      return json([
+        { info: { id: 'u-1', role: 'user', time: { created: Date.now() - 1000 } }, parts: [{ type: 'text', text: '你好' }] },
+        { info: { id: 'a-1', role: 'assistant', time: { created: Date.now() } }, parts: [{ type: 'text', text: 'delayed-reply' }] },
+      ])
+    }
+    if (url.endsWith('/global/health') && method === 'GET') {
+      return json({ healthy: true, version: '0.0-test' })
+    }
+    return json({ message: `unhandled ${method} ${url}` }, 500)
+  })
+}
+
 async function pollUntil(
   fn: () => Promise<boolean>,
   opts: { maxMs?: number; stepMs?: number } = {},
@@ -141,6 +174,18 @@ describe('M1 API', () => {
     expect(res.status).toBe(200)
     const body = (await res.json()) as { sessions: unknown[] }
     expect(Array.isArray(body.sessions)).toBe(true)
+  })
+
+  it('service token cannot elevate to admin via X-Service-User', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/admin/audit', {
+      method: 'GET',
+      headers: svcHdr('admin'),
+    })
+    expect(res.status).toBe(403)
   })
 
   it('invalid service token falls back to JWT auth', async () => {
@@ -219,6 +264,36 @@ describe('M1 API', () => {
       vi.unstubAllGlobals()
       vi.unstubAllEnvs()
     }
+  })
+
+  it('returns 409 when same session has an in-flight turn', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
+    vi.stubGlobal('fetch', mockOcFetchWithDelayedMessage(120))
+
+    const { app } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('llm-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'llm check' }),
+    })
+    expect(create.status).toBe(201)
+
+    const first = app.request('/api/v1/sessions/oc-s1/messages', {
+      method: 'POST',
+      headers: { ...hdr('llm-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'first' }),
+    })
+    const second = await app.request('/api/v1/sessions/oc-s1/messages', {
+      method: 'POST',
+      headers: { ...hdr('llm-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'second' }),
+    })
+    expect(second.status).toBe(409)
+
+    const firstRes = await first
+    expect(firstRes.status).toBe(202)
   })
 
   it('list sessions returns empty for new user', async () => {
@@ -517,6 +592,28 @@ describe('M1 API', () => {
     expect(res.status).toBe(400)
   })
 
+  it('POST /api/v1/agui rejects copilotkit service calls without delegated run context', async () => {
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/agui', {
+      method: 'POST',
+      headers: {
+        ...svcHdr('copilotkit'),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        threadId: 't-no-delegation',
+        runId: 'r-no-delegation',
+        messages: [{ id: 'm1', role: 'user', content: 'hello' }],
+      }),
+    })
+    expect(res.status).toBe(401)
+    const body = (await res.json()) as { code: string }
+    expect(body.code).toBe('DELEGATION_REQUIRED')
+  })
+
   it('POST /api/v1/agui with invalid JSON returns 400', async () => {
     vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     const { app } = makeSystem()
@@ -526,6 +623,102 @@ describe('M1 API', () => {
       body: 'not-json',
     })
     expect(res.status).toBe(400)
+  })
+
+  // ─── PATCH session title ───
+
+  it('PATCH session title updates and returns new title', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+
+    const { app } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('patch-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'original' }),
+    })
+    expect(create.status).toBe(201)
+    const { session_id } = (await create.json()) as { session_id: string }
+
+    const patch = await app.request(`/api/v1/sessions/${session_id}`, {
+      method: 'PATCH',
+      headers: { ...hdr('patch-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '重命名后的会话' }),
+    })
+    expect(patch.status).toBe(200)
+    const body = (await patch.json()) as { session_id: string; title: string }
+    expect(body.title).toBe('重命名后的会话')
+
+    const detail = await app.request(`/api/v1/sessions/${session_id}`, { headers: hdr('patch-user') })
+    const d = (await detail.json()) as { title: string }
+    expect(d.title).toBe('重命名后的会话')
+  })
+
+  it('PATCH session returns 404 for nonexistent session', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const res = await app.request('/api/v1/sessions/no-such', {
+      method: 'PATCH',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'x' }),
+    })
+    expect(res.status).toBe(404)
+  })
+
+  it('PATCH session returns 400 for empty title', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
+    vi.stubGlobal('fetch', mockOcFetch())
+
+    const { app } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'test' }),
+    })
+    const { session_id } = (await create.json()) as { session_id: string }
+
+    const res = await app.request(`/api/v1/sessions/${session_id}`, {
+      method: 'PATCH',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '' }),
+    })
+    expect(res.status).toBe(400)
+  })
+
+  // ─── Auto title generation after first message ───
+
+  it('auto-generates session title after first message', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
+    vi.stubGlobal('fetch', mockOcFetch())
+
+    const { app, store } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('auto-title-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '会话 14:32:05' }),
+    })
+    expect(create.status).toBe(201)
+    const { session_id } = (await create.json()) as { session_id: string }
+
+    await app.request(`/api/v1/sessions/${session_id}/messages`, {
+      method: 'POST',
+      headers: { ...hdr('auto-title-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '帮我分析一下最近的市场行情' }),
+    })
+
+    await pollUntil(async () => {
+      const s = store.getSession(session_id, 'auto-title-user')
+      return s != null && s.title !== '会话 14:32:05' && s.title !== '新会话'
+    })
+
+    const s = store.getSession(session_id, 'auto-title-user')
+    expect(s!.title).toBe('帮我分析一下最近的市场行情')
   })
 
   // ─── Permission resolve ───
@@ -539,5 +732,30 @@ describe('M1 API', () => {
       body: JSON.stringify({ request_id: 'r1', allow: true }),
     })
     expect(res.status).toBe(404)
+  })
+})
+
+describe('generateSessionTitle', () => {
+  it('returns user message when short enough', () => {
+    expect(generateSessionTitle('你好世界', '')).toBe('你好世界')
+  })
+
+  it('truncates long messages with ellipsis', () => {
+    const long = '这是一段非常非常非常长的消息内容，用来测试自动标题生成功能是否能够正确截断并添加省略号表示还有更多内容'
+    const title = generateSessionTitle(long, '')
+    expect(title.length).toBeLessThanOrEqual(45)
+    expect(title.endsWith('…')).toBe(true)
+  })
+
+  it('strips code fences and [perm] markers', () => {
+    const msg = '[perm] 请执行 ```js\nconsole.log("hi")\n``` 这段代码'
+    const title = generateSessionTitle(msg, '')
+    expect(title).not.toContain('[perm]')
+    expect(title).not.toContain('```')
+  })
+
+  it('returns 新会话 for empty input', () => {
+    expect(generateSessionTitle('', '')).toBe('新会话')
+    expect(generateSessionTitle('   ', '')).toBe('新会话')
   })
 })

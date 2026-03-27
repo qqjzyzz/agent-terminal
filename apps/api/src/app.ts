@@ -51,15 +51,69 @@ export interface CreateAppOptions {
   corsOrigins?: string[]
 }
 
+type TurnSlot = { traceId: string; startedAt: number }
+type CopilotRunDelegation = { userId: string; expiresAt: number }
+
+const COPILOTKIT_SERVICE_USER = 'copilotkit'
+const COPILOT_RUN_DELEGATION_TTL_MS = 10 * 60_000
+
+function parseAdminUsers(): Set<string> {
+  const raw = process.env.ADMIN_USER_IDS?.trim()
+  if (!raw) return new Set()
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
+}
+
+const TITLE_MAX_LEN = 40
+
+export function generateSessionTitle(userMessage: string, assistantReply: string): string {
+  const src = userMessage.trim()
+  if (!src) return '新会话'
+
+  // Strip markdown/code fences, excessive whitespace
+  const cleaned = src
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`[^`]+`/g, '')
+    .replace(/\[perm\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!cleaned) return '新会话'
+
+  if (cleaned.length <= TITLE_MAX_LEN) return cleaned
+
+  // Truncate at word/punctuation boundary
+  const truncated = cleaned.slice(0, TITLE_MAX_LEN)
+  const lastSpace = truncated.lastIndexOf(' ')
+  const lastChinese = truncated.search(/[\u4e00-\u9fff][^\u4e00-\u9fff]*$/)
+  const breakAt = Math.max(lastSpace, lastChinese)
+  const result = breakAt > TITLE_MAX_LEN * 0.4 ? truncated.slice(0, breakAt + 1).trim() : truncated.trim()
+  return result + '…'
+}
+
 export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
   const app = new Hono<{ Variables: AppVariables }>()
+  const inFlightTurns = new Map<string, TurnSlot>()
+  const delegatedCopilotRuns = new Map<string, CopilotRunDelegation>()
+  const adminUsers = parseAdminUsers()
+
+  const pruneDelegations = () => {
+    const now = Date.now()
+    for (const [runId, d] of delegatedCopilotRuns.entries()) {
+      if (d.expiresAt <= now) delegatedCopilotRuns.delete(runId)
+    }
+  }
 
   const corsOrigins = opts?.corsOrigins ?? parseCorsOrigins()
   app.use(
     '/*',
     cors({
       origin: corsOrigins,
-      allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+      allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
       exposeHeaders: ['X-Trace-Id'],
     }),
@@ -76,9 +130,10 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     // Service-to-service calls via shared secret bypass JWT.
     const serviceToken = c.req.header('X-Service-Token')
     if (serviceToken && validateServiceToken(serviceToken)) {
-      const svcUser = c.req.header('X-Service-User') || 'service'
-      c.set('userId', svcUser)
-      c.set('isAdmin', svcUser === 'admin')
+      const svcUser = c.req.header('X-Service-User')?.trim()
+      // Never grant admin via service headers; service callers are machine identities.
+      c.set('userId', svcUser === COPILOTKIT_SERVICE_USER ? COPILOTKIT_SERVICE_USER : 'service')
+      c.set('isAdmin', false)
       await next()
       return
     }
@@ -93,7 +148,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       return c.json({ code: 'UNAUTHORIZED', message: 'valid bearer jwt required', trace_id: c.get('traceId') }, 401)
     }
     c.set('userId', userId)
-    c.set('isAdmin', false)
+    c.set('isAdmin', adminUsers.has(userId))
     await next()
   })
 
@@ -181,6 +236,30 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     })
   })
 
+  app.patch('/api/v1/sessions/:id', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return err(c, 400, 'INVALID_BODY', 'invalid json')
+    }
+    const o = body as { title?: unknown }
+    if (typeof o.title !== 'string' || !o.title.trim()) {
+      return err(c, 400, 'INVALID_BODY', 'title (non-empty string) required')
+    }
+    const ok = store.updateSessionTitle(id, userId, o.title.trim())
+    if (!ok) return err(c, 404, 'NOT_FOUND', 'session not found')
+    hub.publish(id, {
+      event: 'session.title_updated',
+      data: { session_id: id, title: o.title.trim() },
+    })
+    return c.json({ session_id: id, title: o.title.trim(), trace_id: c.get('traceId') })
+  })
+
   app.delete('/api/v1/sessions/:id', (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
@@ -215,25 +294,70 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
     if (!opencodeBackendEnabled()) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     const agentInput = content.replaceAll('[perm]', '').replace(/\s+/g, ' ').trim() || '…'
+    const existing = inFlightTurns.get(id)
+    if (existing) {
+      return err(c, 409, 'TURN_IN_PROGRESS', 'previous turn is still running for this session')
+    }
+    inFlightTurns.set(id, { traceId, startedAt: Date.now() })
+
+    const isFirstMessage = /^会话\s/.test(session.title) || session.title === '新会话'
 
     void (async () => {
-      const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
-      hub.publish(id, {
-        event: 'message.done',
-        data: {
-          session_id: id,
-          sandbox_id: session.sandbox_id,
-          trace_id: traceId,
-          model_route: 'opencode',
-          role: 'assistant',
-          content: reply,
-        },
-      })
+      try {
+        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
+        hub.publish(id, {
+          event: 'message.done',
+          data: {
+            session_id: id,
+            sandbox_id: session.sandbox_id,
+            trace_id: traceId,
+            model_route: 'opencode',
+            role: 'assistant',
+            content: reply,
+          },
+        })
+
+        if (isFirstMessage) {
+          const autoTitle = generateSessionTitle(content, reply)
+          store.updateSessionTitle(id, userId, autoTitle)
+          hub.publish(id, {
+            event: 'session.title_updated',
+            data: { session_id: id, title: autoTitle },
+          })
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        hub.publish(id, {
+          event: 'agent.error',
+          data: {
+            session_id: id,
+            sandbox_id: session.sandbox_id,
+            trace_id: traceId,
+            code: 'AGENT_TURN_FAILED',
+            message: msg,
+          },
+        })
+        if (db) {
+          writeAuditLog(db, {
+            trace_id: traceId,
+            user_id: userId,
+            action: 'agent.turn.failed',
+            resource_type: 'session',
+            resource_id: id,
+            detail: msg,
+          })
+        }
+      } finally {
+        const cur = inFlightTurns.get(id)
+        if (cur?.traceId === traceId) inFlightTurns.delete(id)
+      }
     })()
 
     return c.json(
       {
         accepted: true,
+        processing: 'background',
+        concurrency: '1 turn per session',
         trace_id: traceId,
         session_id: id,
         sandbox_id: session.sandbox_id,
@@ -589,7 +713,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
   // --- AG-UI Protocol endpoint (standalone, for direct AG-UI clients) ---
   app.post('/api/v1/agui', async (c) => {
-    const userId = c.get('userId')
+    const requestUserId = c.get('userId')
     let input: unknown
     try {
       input = await c.req.json()
@@ -599,6 +723,19 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     const body = input as { threadId?: string; runId?: string; messages?: unknown[] }
     if (!body.threadId || !body.runId || !Array.isArray(body.messages)) {
       return err(c, 400, 'INVALID_BODY', 'threadId, runId, messages required')
+    }
+    let userId = requestUserId
+    if (requestUserId === COPILOTKIT_SERVICE_USER) {
+      pruneDelegations()
+      const delegated = delegatedCopilotRuns.get(body.runId)
+      if (!delegated) {
+        return err(c, 401, 'DELEGATION_REQUIRED', 'missing Copilot delegated user context')
+      }
+      if (delegated.expiresAt <= Date.now()) {
+        delegatedCopilotRuns.delete(body.runId)
+        return err(c, 401, 'DELEGATION_EXPIRED', 'Copilot delegated user context expired')
+      }
+      userId = delegated.userId
     }
 
     c.header('Content-Type', 'text/event-stream')
@@ -627,7 +764,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   const serviceToken = getServiceToken()
   const aguiHeaders: Record<string, string> = {
     'X-Service-Token': serviceToken,
-    'X-Service-User': 'copilotkit',
+    'X-Service-User': COPILOTKIT_SERVICE_USER,
   }
   const aguiAgent = new HttpAgent({ url: `${selfBase}/api/v1/agui`, headers: aguiHeaders })
 
@@ -703,6 +840,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   })
 
   app.all('/api/v1/copilotkit', async (c) => {
+    const requestUserId = c.get('userId')
     const raw = c.req.raw
     let request = raw
 
@@ -719,6 +857,13 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
           let patched = false
           if (!envelope.body.threadId) { envelope.body.threadId = crypto.randomUUID(); patched = true }
           if (!envelope.body.runId)    { envelope.body.runId    = crypto.randomUUID(); patched = true }
+          if (requestUserId !== COPILOTKIT_SERVICE_USER && requestUserId !== 'service') {
+            pruneDelegations()
+            delegatedCopilotRuns.set(envelope.body.runId, {
+              userId: requestUserId,
+              expiresAt: Date.now() + COPILOT_RUN_DELEGATION_TTL_MS,
+            })
+          }
           if (patched) {
             const headers = new Headers(raw.headers)
             headers.delete('content-length')

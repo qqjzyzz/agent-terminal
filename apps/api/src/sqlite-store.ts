@@ -82,12 +82,19 @@ export class SqliteSessionStore {
     return session
   }
 
-  async createOcSession(userId: string, title: string, opencodeId: string, createdMs?: number): Promise<Session> {
+  async createOcSession(
+    userId: string,
+    title: string,
+    opencodeId: string,
+    createdMs?: number,
+    terminalSessionId?: string,
+  ): Promise<Session> {
     const sandbox_id = await this.sandboxForUser(userId)
     const now = new Date(createdMs ?? Date.now()).toISOString()
     const updatedAt = new Date().toISOString()
+    const sessionId = terminalSessionId?.trim() || opencodeId
     const session: Session = {
-      session_id: opencodeId,
+      session_id: sessionId,
       user_id: userId,
       sandbox_id,
       title: title?.trim() || '新会话',
@@ -100,13 +107,13 @@ export class SqliteSessionStore {
       `INSERT OR REPLACE INTO sessions
        (session_id, user_id, sandbox_id, title, created_at, deleted, opencode_session_id, message_source, updated_at)
        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-    ).run(opencodeId, userId, sandbox_id, session.title, now, opencodeId, 'opencode', updatedAt)
+    ).run(sessionId, userId, sandbox_id, session.title, now, opencodeId, 'opencode', updatedAt)
 
     writeAuditLog(this.db, {
       user_id: userId,
       action: 'session.create_oc',
       resource_type: 'session',
-      resource_id: opencodeId,
+        resource_id: sessionId,
     })
 
     return session
@@ -143,6 +150,13 @@ export class SqliteSessionStore {
         resource_id: sessionId,
       })
     }
+    return info.changes > 0
+  }
+
+  updateSessionTitle(sessionId: string, userId: string, title: string): boolean {
+    const info = this.db.prepare(
+      'UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ? AND user_id = ? AND deleted = 0',
+    ).run(title, new Date().toISOString(), sessionId, userId)
     return info.changes > 0
   }
 
