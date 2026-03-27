@@ -28,6 +28,7 @@ import { createSandboxProvider, currentProviderType } from './sandbox-provider-f
 import { openDatabase, pruneAuditLog } from './database.js'
 import { ensureServiceToken } from './auth-context.js'
 import { MarketplaceClient } from './marketplace-client.js'
+import { createSessionEventTerminalLogger, sessionEventLogEnabled } from './session-event-terminal-logger.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 loadEnv({ path: path.join(__dirname, '../.env') })
@@ -99,7 +100,8 @@ if (sseBusMode === 'sqlite') {
   }
 }
 
-const hub = new SessionSseHub(sseBus)
+const sessionEventTap = sessionEventLogEnabled() ? createSessionEventTerminalLogger() : null
+const hub = new SessionSseHub(sseBus, sessionEventTap)
 const sseBridge = ocCfg ? new OpencodeSseBridge(ocCfg, hub) : null
 sseBridge?.start()
 
@@ -147,4 +149,7 @@ serve({ fetch: app.fetch, port }, (info) => {
     console.log('opencode proxy: required (set OPENCODE_BASE_URL or LLM_GATEWAY_BASE_URL, plus OPENCODE_DIRECTORY)')
   }
   console.log(`sandbox proxy: ${sandboxProxyBaseUrl ?? '(disabled)'}`)
+  if (sessionEventLogEnabled()) {
+    console.log('session event log: SESSION_EVENT_LOG=1 (stdout); heartbeats: SESSION_EVENT_LOG_HEARTBEAT=1')
+  }
 })

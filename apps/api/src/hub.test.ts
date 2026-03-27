@@ -60,4 +60,13 @@ describe('SessionSseHub', () => {
     const hub = new SessionSseHub()
     expect(() => hub.publish('no-one', { event: 'ping', data: {} })).not.toThrow()
   })
+
+  it('invokes onPublishTap on publish', () => {
+    const tap = vi.fn()
+    const hub = new SessionSseHub(null, tap)
+    const payload: SsePayload = { event: 'tool.start', data: { tool_name: 'x' } }
+    hub.publish('s1', payload)
+    expect(tap).toHaveBeenCalledTimes(1)
+    expect(tap).toHaveBeenCalledWith('s1', payload)
+  })
 })
