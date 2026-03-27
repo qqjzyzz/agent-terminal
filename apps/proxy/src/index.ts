@@ -18,8 +18,9 @@
 
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
-import { join, dirname } from 'node:path'
+import { join, dirname, basename } from 'node:path'
 import { mkdir, writeFile, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { timingSafeEqual } from 'node:crypto'
 
 const app = new Hono()
 
@@ -30,6 +31,16 @@ function env(key: string, fallback: string): string {
 const OPENCODE_BASE_URL = () => env('OPENCODE_BASE_URL', 'http://127.0.0.1:4096')
 const OPENCODE_DIRECTORY = () => env('OPENCODE_DIRECTORY', '/tmp/sandbox')
 const SERVICE_TOKEN = () => env('INTERNAL_SERVICE_TOKEN', '')
+
+/** Strip path traversal and restrict to safe directory names. */
+function sanitizeSkillRef(raw: string | undefined): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed) return null
+  const safe = basename(trimmed)
+  if (!safe || safe === '.' || safe === '..' || safe !== trimmed) return null
+  if (!/^[a-zA-Z0-9._-]+$/.test(safe)) return null
+  return safe
+}
 
 function corsOrigins(): string[] {
   const raw = env('CORS_ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000')
@@ -46,10 +57,15 @@ app.use(
   }),
 )
 
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+}
+
 app.use('/*', async (c, next) => {
   const token = c.req.header('X-Service-Token')
   const expected = SERVICE_TOKEN()
-  if (expected && token !== expected) {
+  if (expected && (!token || !constantTimeEqual(token, expected))) {
     return c.json({ code: 'UNAUTHORIZED', message: 'invalid service token' }, 401)
   }
   await next()
@@ -91,11 +107,14 @@ app.post('/skill/upload', async (c) => {
     return c.json({ code: 'INVALID_BODY', message: 'invalid json' }, 400)
   }
 
-  const ref = body.skill_ref?.trim()
-  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill_ref required' }, 400)
+  const rawRef = body.skill_ref?.trim()
+  if (!rawRef) return c.json({ code: 'INVALID_BODY', message: 'skill_ref required' }, 400)
   if (!body.files || typeof body.files !== 'object') {
     return c.json({ code: 'INVALID_BODY', message: 'files object required' }, 400)
   }
+
+  const ref = sanitizeSkillRef(rawRef)
+  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill_ref contains invalid characters' }, 400)
 
   const destDir = join(OPENCODE_DIRECTORY(), '.claude/skills', ref)
   await mkdir(destDir, { recursive: true })
@@ -114,8 +133,8 @@ app.post('/skill/upload', async (c) => {
 })
 
 app.delete('/skill/:ref', async (c) => {
-  const ref = c.req.param('ref')?.trim()
-  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill ref required' }, 400)
+  const ref = sanitizeSkillRef(c.req.param('ref'))
+  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill ref required or contains invalid characters' }, 400)
 
   const dir = join(OPENCODE_DIRECTORY(), '.claude/skills', ref)
   try {
@@ -128,8 +147,8 @@ app.delete('/skill/:ref', async (c) => {
 })
 
 app.get('/skill/:ref', async (c) => {
-  const ref = c.req.param('ref')?.trim()
-  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill ref required' }, 400)
+  const ref = sanitizeSkillRef(c.req.param('ref'))
+  if (!ref) return c.json({ code: 'INVALID_BODY', message: 'skill ref required or contains invalid characters' }, 400)
 
   const mdPath = join(OPENCODE_DIRECTORY(), '.claude/skills', ref, 'SKILL.md')
   try {

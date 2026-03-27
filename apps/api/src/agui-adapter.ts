@@ -82,7 +82,7 @@ export async function handleAgUiRequest(
       ocSessionId = existing.opencode_session_id || existing.session_id
     } else {
       const created = await opencodeCreateSession(cfg, 'CopilotKit Session')
-      store.createOcSession(userId, 'CopilotKit Session', created.id, undefined)
+      await store.createOcSession(userId, 'CopilotKit Session', created.id, undefined)
       ocSessionId = created.id
     }
 
