@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-const DEFAULT_MARKETPLACE_URL = 'https://agentskillhub.dev'
 const FETCH_TIMEOUT = 15_000
 
 function safePathUnder(baseDir: string, relPath: string): string | null {
@@ -72,15 +71,15 @@ function relevanceScore(skill: MarketplaceSearchResult, queryLower: string): num
 }
 
 /**
- * HTTP client for the external AI Marketplace (Agent Skills Hub).
+ * HTTP client for the internal AI Marketplace.
  * Maps to the "AI Marketplace" box in the architecture diagram (External Services layer).
- * In production, swap `baseUrl` to the internal Git-backed marketplace.
+ * Base URL must be provided via `SKILLS_MARKETPLACE_URL` environment variable.
  */
 export class MarketplaceClient {
   private readonly baseUrl: string
 
-  constructor(baseUrl?: string) {
-    this.baseUrl = (baseUrl ?? DEFAULT_MARKETPLACE_URL).replace(/\/$/, '')
+  constructor(baseUrl: string) {
+    this.baseUrl = baseUrl.replace(/\/$/, '')
   }
 
   get enabled(): boolean {
@@ -250,62 +249,47 @@ export class MarketplaceClient {
 
   /**
    * Download skill files to destDir.
-   * Architecture flow: AI Marketplace → git clone → Skills 服务 → upload → .claude/skills/
-   * Implementation: API detail (skillMdRaw) → write to disk; fallback to GitHub raw content.
+   * Architecture flow: AI Marketplace → Skills 服务 → upload → .claude/skills/
+   * Fetches skill content entirely from the internal marketplace API.
    */
   async downloadToDir(
     owner: string,
     slug: string,
-    sourceRepo: string,
+    _sourceRepo: string,
     destDir: string,
   ): Promise<{ ok: boolean; files: string[]; error?: string }> {
     const detail = await this.getSkillDetail(owner, slug)
 
-    if (detail?.skill_md_raw) {
-      await fs.mkdir(destDir, { recursive: true })
-      await fs.writeFile(path.join(destDir, 'SKILL.md'), detail.skill_md_raw, 'utf8')
-      const files = ['SKILL.md']
+    if (!detail?.skill_md_raw) {
+      return { ok: false, files: [], error: 'could not download skill content from marketplace' }
+    }
 
-      if (detail.file_manifest.length > 1 && sourceRepo) {
-        for (const f of detail.file_manifest) {
-          if (f.path === 'SKILL.md') continue
-          try {
-            const rawUrl = `https://raw.githubusercontent.com/${sourceRepo}/${detail.default_branch}/${detail.skill_path}/${f.path}`
-            const resp = await fetch(rawUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
-            if (resp.ok) {
-              const content = await resp.text()
-              const filePath = safePathUnder(destDir, f.path)
-              if (!filePath) continue
-              await fs.mkdir(path.dirname(filePath), { recursive: true })
-              await fs.writeFile(filePath, content, 'utf8')
-              files.push(f.path)
-            }
-          } catch {
-            /* supplementary file download is best-effort */
+    await fs.mkdir(destDir, { recursive: true })
+    await fs.writeFile(path.join(destDir, 'SKILL.md'), detail.skill_md_raw, 'utf8')
+    const files = ['SKILL.md']
+
+    if (detail.file_manifest.length > 1) {
+      for (const f of detail.file_manifest) {
+        if (f.path === 'SKILL.md') continue
+        try {
+          const fileUrl = `${this.baseUrl}/api/v1/u/${encodeURIComponent(owner)}/skills/${encodeURIComponent(slug)}/files/${encodeURIComponent(f.path)}`
+          const resp = await fetch(fileUrl, {
+            headers: { Accept: 'application/octet-stream' },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT),
+          })
+          if (resp.ok) {
+            const content = await resp.text()
+            const filePath = safePathUnder(destDir, f.path)
+            if (!filePath) continue
+            await fs.mkdir(path.dirname(filePath), { recursive: true })
+            await fs.writeFile(filePath, content, 'utf8')
+            files.push(f.path)
           }
+        } catch {
+          /* supplementary file download is best-effort */
         }
       }
-      return { ok: true, files }
     }
-
-    // Fallback: GitHub raw content download (equivalent to git clone + extract)
-    if (sourceRepo) {
-      const branch = detail?.default_branch ?? 'main'
-      const skillPath = detail?.skill_path ?? slug
-      try {
-        const rawUrl = `https://raw.githubusercontent.com/${sourceRepo}/${branch}/${skillPath}/SKILL.md`
-        const resp = await fetch(rawUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
-        if (resp.ok) {
-          const content = await resp.text()
-          await fs.mkdir(destDir, { recursive: true })
-          await fs.writeFile(path.join(destDir, 'SKILL.md'), content, 'utf8')
-          return { ok: true, files: ['SKILL.md'] }
-        }
-      } catch {
-        /* fall through */
-      }
-    }
-
-    return { ok: false, files: [], error: 'could not download skill content from marketplace or source repo' }
+    return { ok: true, files }
   }
 }

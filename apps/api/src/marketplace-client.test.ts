@@ -6,7 +6,7 @@ describe('MarketplaceClient', () => {
     vi.unstubAllGlobals()
   })
 
-  it('maps agentskillhub.dev /api/v1/search JSON shape (no ownerUsername) to results', async () => {
+  it('maps marketplace /api/v1/search JSON shape (no ownerUsername) to results', async () => {
     const hubPayload = {
       skills: [
         {

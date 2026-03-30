@@ -40,7 +40,7 @@
 ### 1.3 非目标（当前版本不做）
 
 - 不自研 Agent 内核替代 OpenCode（以集成已定版能力为主）。
-- 不接入不可信的公网「技能市场」作为默认来源。
+- 不接入不可信的公网技能市场作为默认来源；技能安装统一经内部 AI Marketplace 服务。
 - 不在本文档中承诺具体供应商或牌照表述（由合规与法务单独定稿）。
 
 ---
@@ -54,7 +54,7 @@
 | 浏览器层 | SPA、类 Copilot 聊天（AG-UI 子集 + SSE）、技能管理 UI、会话管理 | React、Vite；（CopilotKit 集成见 §4.1） |
 | 应用层 | REST 编排、AG-UI 运行时适配、SSE 桥接、技能下发、沙箱客户端 | Hono + Bun（端口 3000） |
 | 沙箱层 | CORS/转发、Agent 内核、工具执行、技能与本地数据 | Bun Proxy（:8080）、OpenCode Server（:4096）、Docker/MicroVM |
-| 外部依赖 | 模型与提示词网关、内网技能目录、可选统一出口 | LLM / Prompt 网关；**AI Marketplace**（产品架构图用语，实现为**内网受控 Git**，见 `SKILLS_GIT_BASE`）；**Stargate**（若采用，见 §2.2） |
+| 外部依赖 | 模型与提示词网关、内网技能目录、可选统一出口 | LLM / Prompt 网关；**AI Marketplace**（内网技能安装服务，通过 `SKILLS_MARKETPLACE_URL` 配置）；**Stargate**（若采用，见 §2.2） |
 
 ### 2.2 请求与事件流（逻辑顺序）
 
@@ -83,7 +83,7 @@
 | 沙箱粒度 | **每用户一个沙箱** | 用户维度绑定 `sandbox_id` / 内网访问端点；会话发生在该沙箱内；需定义创建、休眠、回收与离职处理 |
 | OpenCode | **集成已定版可部署实例** | 版本锁定、变更走发布流程；不自研内核 |
 | 前端协议 | **长期对齐 AG-UI** | 先对齐可用字段与事件，再持续收敛到完整协议 |
-| 技能来源 | **内网 Git + 审批发布 + 版本固定** | 禁止默认从未验证公网源拉取；发布需可追溯（变更单、审批人、版本号） |
+| 技能来源 | **内部 AI Marketplace + 审批发布 + 版本固定** | 技能统一经内部 AI Marketplace 安装，禁止从未验证公网源拉取；发布需可追溯（变更单、审批人、版本号） |
 | 数据与模型 | **默认敏感数据不出沙箱**；**LLM 仅走内部网关** | 客户标识、持仓、合同等按数据分级处理；Hono 记录审计并与沙箱日志共用 `trace_id` |
 
 ---
@@ -185,7 +185,7 @@
 |------|------|------|
 | 会话与消息（`/sessions*`） | **OpenCode-only** | 对话链路（消息提交 + SSE 回传）固定走 OpenCode，不提供 mock 分支 |
 | 权限确认（`/sessions/:id/permissions/resolve`） | OpenCode-only | 回写 OpenCode pending permission；OpenCode 不可用时返回错误并记录审计 |
-| 技能目录/安装/同步（`/skills*`） | 内网 Git 真实实现 | 目录固定来源 `SKILLS_GIT_BASE`，安装/同步/卸载均落到沙箱 `.claude/skills/` 与 `AGENTS.md` 同步 |
+| 技能目录/安装/同步（`/skills*`） | AI Marketplace + 本地目录 | 主路径为内部 AI Marketplace（`SKILLS_MARKETPLACE_URL`），备用为本地 `SKILLS_GIT_BASE`；安装/同步/卸载均落到沙箱 `.claude/skills/` 与 `AGENTS.md` 同步 |
 | MCP 注册（`/mcp/servers*`） | 生产化实现中 | 当前可联调，需补齐鉴权、持久化与沙箱侧一致性策略（不引入模拟数据） |
 
 ### 7.2 SSE
@@ -243,7 +243,7 @@ agent-terminal/
 | `OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD` | OpenCode Basic Auth（启用服务认证时使用；本地可留空） |
 | `KIMI_API_KEY` | Moonshot/Kimi 凭证（由 OpenCode 读取；建议放在本地 `.env`） |
 | `LLM_GATEWAY_URL` | 仅沙箱或 OpenCode 配置侧可见，不暴露给浏览器 |
-| `SKILLS_GIT_BASE` | 内网技能仓库基地址（只读克隆；与架构图 **AI Marketplace** 为同一受控源） |
+| `SKILLS_GIT_BASE` | 内网技能仓库基地址（只读克隆；本地目录补充来源，主路径为 `SKILLS_MARKETPLACE_URL`） |
 | `STARGATE_*`（示例） | 若启用 Stargate，按内网规范配置端点与认证；未启用则可忽略 |
 
 ### 9.2 本地开发
@@ -270,7 +270,7 @@ agent-terminal/
 - [ ] **分层一致：** Browser / App / Sandbox / External 四层结构、关键组件命名与连接关系与图示一致。  
 - [ ] **主链路闭环：** 浏览器输入 → Hono API → Bun Proxy → OpenCode Server → SSE 回前端，全程可观测、可复现。  
 - [ ] **技能链路闭环：** Skills Service 完成目录读取、安装/同步/卸载，沙箱 `.claude/skills/` 与 `AGENTS.md` 保持一致。  
-- [ ] **外部依赖口径一致：** LLM 调用仅走内部网关；AI Marketplace 按内网受控 Git 口径实现；Stargate 为可选增强链路。  
+- [ ] **外部依赖口径一致：** LLM 调用仅走内部网关；AI Marketplace 按内部服务口径实现（`SKILLS_MARKETPLACE_URL`）；Stargate 为可选增强链路。  
 - [ ] **安全与审计达标：** 身份鉴权、权限确认、`trace_id` 贯穿、关键日志可追溯。  
 - [ ] **禁用兜底分支：** 验收环境不允许 mock/fixture 对话链路与绕过鉴权路径。  
 
@@ -300,7 +300,7 @@ agent-terminal/
 | AG-UI | 与 CopilotKit 配合的 Agent 交互协议形态（实现以所选 SDK 版本为准） |
 | MCP | Model Context Protocol，工具与上下文扩展机制 |
 | OpenCode | 沙箱内 AI Agent 内核服务（具体产品名以实现为准） |
-| AI Marketplace | 架构图中的内网技能目录；实现上为 **只读 Git**（`SKILLS_GIT_BASE`），非公网市场 |
+| AI Marketplace | 内网技能安装服务，通过 `SKILLS_MARKETPLACE_URL` 配置；提供技能搜索、详情与下载 API |
 | Stargate | 内网可选组件；沙箱侧工具执行与 SSE 可按规范接入，用于消息/可观测/统一出口等（以实现为准） |
 
 ---
