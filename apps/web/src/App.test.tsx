@@ -2,14 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, within, waitFor, fireEvent } from '@testing-library/react'
 import { App } from './App.js'
 
-vi.mock('@copilotkit/react-ui', () => ({
-  CopilotChat: () => <div data-testid="copilot-chat">CopilotChat mock</div>,
-}))
-
-vi.mock('@copilotkit/react-core', () => ({
-  useCopilotContext: () => ({ setThreadId: vi.fn() }),
-}))
-
 type SessionRow = { session_id: string; title: string; created_at: string; sandbox_id: string }
 type MessageRow = { message_id: string; role: string; content: string; created_at: string }
 
@@ -147,15 +139,6 @@ describe('App', () => {
 })
 
 describe('App user workflows (E2E-style)', () => {
-  it('switches to CopilotChat mode and shows embedded chat', async () => {
-    const { container } = render(<App />)
-    await waitFor(() => expect(router.fetchMock).toHaveBeenCalled())
-    const sidebar = container.querySelector('.at-sidebar') as HTMLElement
-
-    fireEvent.click(within(sidebar).getByRole('button', { name: 'CopilotChat' }))
-    expect(await screen.findByTestId('copilot-chat')).toBeInTheDocument()
-  })
-
   it('creates a session and enables the composer', async () => {
     const { container } = render(<App />)
     await waitFor(() => expect(router.fetchMock).toHaveBeenCalled())

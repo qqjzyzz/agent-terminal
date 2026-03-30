@@ -20,9 +20,6 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes('node_modules')) {
             if (id.includes('react-dom') || id.includes('/react/')) return 'react-vendor'
-            if (id.includes('@copilotkit/react-ui')) return 'copilotkit-ui'
-            if (id.includes('@copilotkit/react-core')) return 'copilotkit-core'
-            if (id.includes('@copilotkit')) return 'copilotkit-shared'
           }
         },
       },

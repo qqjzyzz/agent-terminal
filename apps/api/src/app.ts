@@ -21,16 +21,9 @@ import type { McpRegistry } from './mcp-registry.js'
 import type { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
 import type { SandboxManager } from './sandbox-binding.js'
 import { resolvePermissionDecision } from './permissions.js'
-import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken, getServiceToken } from './auth-context.js'
-import { handleAgUiRequest } from './agui-adapter.js'
+import { authTrustJwtSubFromEnv, resolveUserIdFromRequest, validateServiceToken } from './auth-context.js'
 import { writeAuditLog } from './database.js'
 import type { DB } from './database.js'
-import {
-  CopilotRuntime,
-  ExperimentalEmptyAdapter,
-  copilotRuntimeNodeHttpEndpoint,
-} from '@copilotkit/runtime'
-import { HttpAgent } from '@ag-ui/client'
 
 export type AppVariables = {
   traceId: string
@@ -52,10 +45,6 @@ export interface CreateAppOptions {
 }
 
 type TurnSlot = { traceId: string; startedAt: number }
-type CopilotRunDelegation = { userId: string; expiresAt: number }
-
-const COPILOTKIT_SERVICE_USER = 'copilotkit'
-const COPILOT_RUN_DELEGATION_TTL_MS = 10 * 60_000
 
 function parseAdminUsers(): Set<string> {
   const raw = process.env.ADMIN_USER_IDS?.trim()
@@ -97,21 +86,13 @@ export function generateSessionTitle(userMessage: string, assistantReply: string
 
 function shouldAutoTitle(title: string): boolean {
   const t = title.trim()
-  return t === '新会话' || /^会话\s/.test(t) || t === 'CopilotKit Session'
+  return t === '新会话' || /^会话\s/.test(t)
 }
 
 export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
   const app = new Hono<{ Variables: AppVariables }>()
   const inFlightTurns = new Map<string, TurnSlot>()
-  const delegatedCopilotRuns = new Map<string, CopilotRunDelegation>()
   const adminUsers = parseAdminUsers()
-
-  const pruneDelegations = () => {
-    const now = Date.now()
-    for (const [runId, d] of delegatedCopilotRuns.entries()) {
-      if (d.expiresAt <= now) delegatedCopilotRuns.delete(runId)
-    }
-  }
 
   const corsOrigins = opts?.corsOrigins ?? parseCorsOrigins()
   app.use(
@@ -139,9 +120,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     // Service-to-service calls via shared secret bypass JWT.
     const serviceToken = c.req.header('X-Service-Token')
     if (serviceToken && validateServiceToken(serviceToken)) {
-      const svcUser = c.req.header('X-Service-User')?.trim()
-      // Never grant admin via service headers; service callers are machine identities.
-      c.set('userId', svcUser === COPILOTKIT_SERVICE_USER ? COPILOTKIT_SERVICE_USER : 'service')
+      c.set('userId', 'service')
       c.set('isAdmin', false)
       await next()
       return
@@ -737,72 +716,6 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     return c.body(null, 204)
   })
 
-  // --- AG-UI Protocol endpoint (standalone, for direct AG-UI clients) ---
-  app.post('/api/v1/agui', async (c) => {
-    const requestUserId = c.get('userId')
-    let input: unknown
-    try {
-      input = await c.req.json()
-    } catch {
-      return err(c, 400, 'INVALID_BODY', 'invalid json')
-    }
-    const body = input as { threadId?: string; runId?: string; messages?: unknown[] }
-    if (!body.threadId || !body.runId || !Array.isArray(body.messages)) {
-      return err(c, 400, 'INVALID_BODY', 'threadId, runId, messages required')
-    }
-    let userId = requestUserId
-    if (requestUserId === COPILOTKIT_SERVICE_USER) {
-      pruneDelegations()
-      const delegated = delegatedCopilotRuns.get(body.runId)
-      if (!delegated) {
-        return err(c, 401, 'DELEGATION_REQUIRED', 'missing Copilot delegated user context')
-      }
-      if (delegated.expiresAt <= Date.now()) {
-        delegatedCopilotRuns.delete(body.runId)
-        return err(c, 401, 'DELEGATION_EXPIRED', 'Copilot delegated user context expired')
-      }
-      userId = delegated.userId
-    }
-
-    c.header('Content-Type', 'text/event-stream')
-    c.header('Cache-Control', 'no-cache')
-    c.header('Connection', 'keep-alive')
-    c.header('X-Accel-Buffering', 'no')
-
-    return streamSSE(c, async (stream) => {
-      await handleAgUiRequest(
-        body as Parameters<typeof handleAgUiRequest>[0],
-        {
-          write: (data: string) => { void stream.write(data) },
-          close: () => { /* stream closes on function return */ },
-        },
-        store,
-        hub,
-        sseBridge,
-        userId,
-      )
-    })
-  })
-
-  // --- CopilotKit Runtime endpoint ---
-  // Bridge CopilotKit to the AG-UI endpoint which proxies OpenCode.
-  const selfBase = opts?.selfBaseUrl || `http://localhost:${process.env.PORT || 3000}`
-  const serviceToken = getServiceToken()
-  const aguiHeaders: Record<string, string> = {
-    'X-Service-Token': serviceToken,
-    'X-Service-User': COPILOTKIT_SERVICE_USER,
-  }
-  const aguiAgent = new HttpAgent({ url: `${selfBase}/api/v1/agui`, headers: aguiHeaders })
-
-  const copilotRuntime = new CopilotRuntime({
-    agents: { default: aguiAgent },
-  })
-  const copilotHandler = copilotRuntimeNodeHttpEndpoint({
-    runtime: copilotRuntime,
-    serviceAdapter: new ExperimentalEmptyAdapter(),
-    endpoint: '/api/v1/copilotkit',
-  })
-
   // ── MCP consistency check (P1 §8) ──
   app.get('/api/v1/mcp/consistency', async (c) => {
     const userId = c.get('userId')
@@ -863,49 +776,6 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       'SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ? OFFSET ?',
     ).all(limit, offset)
     return c.json({ entries: rows, limit, offset, trace_id: c.get('traceId') })
-  })
-
-  app.all('/api/v1/copilotkit', async (c) => {
-    const requestUserId = c.get('userId')
-    const raw = c.req.raw
-    let request = raw
-
-    // CopilotKit's single-route protocol wraps the real payload inside
-    // { method, params, body }.  The AG-UI RunAgentInputSchema requires
-    // threadId and runId — inject defaults when the frontend omits them.
-    // Both agent/run and agent/connect validate with RunAgentInputSchema.
-    if (raw.method === 'POST') {
-      try {
-        const envelope = await raw.clone().json()
-        const needsPatch = (envelope?.method === 'agent/run' || envelope?.method === 'agent/connect')
-          && typeof envelope.body === 'object' && envelope.body
-        if (needsPatch) {
-          let patched = false
-          if (!envelope.body.threadId) { envelope.body.threadId = crypto.randomUUID(); patched = true }
-          if (!envelope.body.runId)    { envelope.body.runId    = crypto.randomUUID(); patched = true }
-          if (requestUserId !== COPILOTKIT_SERVICE_USER && requestUserId !== 'service') {
-            pruneDelegations()
-            delegatedCopilotRuns.set(envelope.body.runId, {
-              userId: requestUserId,
-              expiresAt: Date.now() + COPILOT_RUN_DELEGATION_TTL_MS,
-            })
-          }
-          if (patched) {
-            const headers = new Headers(raw.headers)
-            headers.delete('content-length')
-            request = new Request(raw.url, {
-              method: raw.method,
-              headers,
-              body: JSON.stringify(envelope),
-            })
-          }
-        }
-      } catch { /* not JSON or parse error — let handler deal with it */ }
-    }
-
-    const response = await copilotHandler(request)
-    if (response instanceof Response) return response
-    return c.text('OK')
   })
 
   return app

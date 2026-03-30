@@ -579,52 +579,6 @@ describe('M1 API', () => {
     expect(res.status).toBe(404)
   })
 
-  // ─── AG-UI endpoint ───
-
-  it('POST /api/v1/agui requires threadId, runId, messages', async () => {
-    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
-    const { app } = makeSystem()
-    const res = await app.request('/api/v1/agui', {
-      method: 'POST',
-      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    })
-    expect(res.status).toBe(400)
-  })
-
-  it('POST /api/v1/agui rejects copilotkit service calls without delegated run context', async () => {
-    vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
-    vi.stubEnv('OPENCODE_DIRECTORY', '/ws')
-    vi.stubGlobal('fetch', mockOcFetch())
-    const { app } = makeSystem()
-    const res = await app.request('/api/v1/agui', {
-      method: 'POST',
-      headers: {
-        ...svcHdr('copilotkit'),
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        threadId: 't-no-delegation',
-        runId: 'r-no-delegation',
-        messages: [{ id: 'm1', role: 'user', content: 'hello' }],
-      }),
-    })
-    expect(res.status).toBe(401)
-    const body = (await res.json()) as { code: string }
-    expect(body.code).toBe('DELEGATION_REQUIRED')
-  })
-
-  it('POST /api/v1/agui with invalid JSON returns 400', async () => {
-    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
-    const { app } = makeSystem()
-    const res = await app.request('/api/v1/agui', {
-      method: 'POST',
-      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
-      body: 'not-json',
-    })
-    expect(res.status).toBe(400)
-  })
-
   // ─── PATCH session title ───
 
   it('PATCH session title updates and returns new title', async () => {
@@ -721,36 +675,6 @@ describe('M1 API', () => {
     expect(s!.title).toBe('帮我分析一下最近的市场行情')
   })
 
-  it('auto-generates title for CopilotKit default session title', async () => {
-    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
-    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
-    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
-    vi.stubGlobal('fetch', mockOcFetch())
-
-    const { app, store } = makeSystem()
-    const create = await app.request('/api/v1/sessions', {
-      method: 'POST',
-      headers: { ...hdr('copilot-title-user'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'CopilotKit Session' }),
-    })
-    expect(create.status).toBe(201)
-    const { session_id } = (await create.json()) as { session_id: string }
-
-    await app.request(`/api/v1/sessions/${session_id}/messages`, {
-      method: 'POST',
-      headers: { ...hdr('copilot-title-user'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: '帮我总结这次会议纪要的关键点' }),
-    })
-
-    await pollUntil(async () => {
-      const s = store.getSession(session_id, 'copilot-title-user')
-      return s != null && s.title !== 'CopilotKit Session'
-    })
-
-    const s = store.getSession(session_id, 'copilot-title-user')
-    expect(s!.title).toBe('帮我总结这次会议纪要的关键点')
-  })
-
   it('uses opencode_session_id when loading messages for thread session', async () => {
     vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     vi.stubEnv('OPENCODE_BASE_URL', 'http://oc.test')
@@ -779,7 +703,7 @@ describe('M1 API', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const { app, store } = makeSystem()
-    await store.createOcSession('thread-user', 'CopilotKit Session', 'ses-real-123', Date.now(), 'thread-local-1')
+    await store.createOcSession('thread-user', '新会话', 'ses-real-123', Date.now(), 'thread-local-1')
 
     const res = await app.request('/api/v1/sessions/thread-local-1', { headers: hdr('thread-user') })
     expect(res.status).toBe(200)
