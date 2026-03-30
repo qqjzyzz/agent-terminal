@@ -3,20 +3,13 @@ import type { SessionEventBus } from './session-event-bus.js'
 
 export type SsePayload = { event: string; data: Record<string, unknown> }
 
-/** Optional tap on every session event (local publish or bus relay); keep side effects out of the hub. */
-export type SsePublishTap = (sessionId: string, payload: SsePayload) => void
-
 /** Per-session fan-out for SSE with optional cross-instance bus relay. */
 export class SessionSseHub {
   private emitters = new Map<string, EventEmitter>()
   private readonly busUnsubscribe: (() => void) | null
 
-  constructor(
-    private bus: SessionEventBus | null = null,
-    private readonly onPublishTap: SsePublishTap | null = null,
-  ) {
+  constructor(private bus: SessionEventBus | null = null) {
     this.busUnsubscribe = this.bus?.subscribe((sessionId, payload) => {
-      this.onPublishTap?.(sessionId, payload)
       this.publishLocal(sessionId, payload)
     }) ?? null
   }
@@ -44,7 +37,6 @@ export class SessionSseHub {
   }
 
   publish(sessionId: string, payload: SsePayload): void {
-    this.onPublishTap?.(sessionId, payload)
     this.publishLocal(sessionId, payload)
     if (!this.bus) return
     try {
