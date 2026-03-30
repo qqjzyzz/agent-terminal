@@ -279,11 +279,77 @@ Plugin 可 hook:
 
 ---
 
+## 开发建议
+
+### Sprint 1（1–2 周）：修复隔离基础 + 补齐主链路缺口
+
+**目标：** 多用户可安全使用，主链路无明显短板
+
+| 序号 | 任务 | 改动范围 | 预估 | 说明 |
+|------|------|----------|------|------|
+| S1-1 | **Per-user `x-opencode-directory` 动态切换** | `opencode-client.ts`、`app.ts` 中间件 | 3d | 🔴 最高优先级。当前所有 OpenCode 调用共用全局 `OPENCODE_DIRECTORY`，多用户场景数据会交叉。改为从 `SandboxManager.getBinding(userId)` 动态获取 `opencode_base_url` + `opencode_directory`，注入每次请求 |
+| S1-2 | 消息分页 | `opencode-client.ts`、`app.ts` GET messages 路由 | 0.5d | 透传 `limit` + `before` cursor 参数到 OpenCode `GET /session/:id/message` |
+| S1-3 | 会话摘要触发 | `opencode-client.ts` 新增 `opencodeSummarize()` | 0.5d | 封装 `POST /session/:id/summarize`，在长对话时前端提供"压缩上下文"按钮 |
+| S1-4 | 待处理权限列表路由 | `app.ts` 新增 GET 路由 | 0.5d | `opencodeListPendingPermissions()` 已封装，加路由暴露给前端即可 |
+| S1-5 | 消息回退/恢复 | `opencode-client.ts` + `app.ts` | 1d | 封装 `POST .../revert` + `unrevert`，前端加"撤回上一轮"按钮 |
+
+### Sprint 2（2 周）：Agent 切换 + 工具可视化
+
+**目标：** 投顾可选不同 Agent 角色，能看到 Agent 在做什么
+
+| 序号 | 任务 | 改动范围 | 预估 | 说明 |
+|------|------|----------|------|------|
+| S2-1 | **Agent 列表 + 切换** | `opencode-client.ts`、`app.ts`、发消息 body | 2d | 封装 `GET /agent`；发消息时传 `agent` 字段。前端加 Agent 选择器下拉 |
+| S2-2 | **工具执行可视化** | 前端组件 + SSE bridge 补全 | 3d | 后端已发 `tool.start`/`tool.end` 事件，前端新增工具执行面板：显示工具名、输入参数、执行状态、输出摘要 |
+| S2-3 | 定义投顾 Agent 角色 | `.opencode/` 配置 | 2d | 在沙箱内创建投顾专属 Agent：投研分析、合规审查、话术生成、报告撰写，各自有独立 prompt 和工具权限 |
+| S2-4 | 权限规则集预配置 | `opencode-client.ts` + 管理面 | 2d | 管理员为不同 Agent 角色预设权限策略（如合规 Agent 禁止 bash，话术 Agent 只读数据） |
+| S2-5 | SSE reasoning 事件映射 | `opencode-sse-bridge.ts` | 1d | 将 OpenCode 的 `reasoning` part 映射到前端，展示 Agent 思考过程（增加透明度） |
+
+### Sprint 3（2 周）：MCP 扩展 + 外部工具接入
+
+**目标：** 通过 MCP 接入第一批外部数据源
+
+| 序号 | 任务 | 改动范围 | 预估 | 说明 |
+|------|------|----------|------|------|
+| S3-1 | MCP connect 补齐 | `opencode-client.ts` | 0.5d | 封装 `POST /mcp/:name/connect` |
+| S3-2 | MCP Resources 对接 | `opencode-client.ts`、`app.ts` | 2d | 封装 `GET /experimental/resource`，投研报告/知识库文档作为 Agent 上下文注入 |
+| S3-3 | MCP 管理 UI | 前端页面 | 3d | 管理员在界面上添加/查看/断开 MCP 服务器 |
+| S3-4 | 第一个投顾 MCP Server | 独立服务 | 3d | 选择一个高价值数据源（如行情/公告/客户画像），包装为 MCP Server 供 Agent 调用 |
+| S3-5 | 自定义工具下发 | `skills-service.ts` 扩展 | 2d | 在技能安装流程中支持下发 `tool/tools/*.ts` 文件到沙箱 |
+
+### Sprint 4（2 周）：合规增强 + 生产化
+
+**目标：** 满足合规审计要求，具备上线条件
+
+| 序号 | 任务 | 改动范围 | 预估 | 说明 |
+|------|------|----------|------|------|
+| S4-1 | 投顾合规 Plugin | `.opencode/` Plugin 开发 | 3d | 利用 OpenCode Plugin hook：`chat.params` 注入合规系统提示词、`experimental.text.complete` 做输出过滤（风险提示、免责声明自动追加） |
+| S4-2 | `trace_id` 全链路贯穿 | `app.ts` 中间件、`opencode-client.ts` header | 2d | 利用 Plugin `chat.headers` hook 注入 `x-trace-id`；Hono 侧生成 → OpenCode 侧透传 → LLM 网关记录 |
+| S4-3 | 审计日志持久化 | `app.ts`、数据库 | 2d | 记录每次消息提交/权限决策/工具执行到审计表，关联 `trace_id` + `user_id` + `session_id` |
+| S4-4 | 沙箱休眠/回收对接 | `sandbox-provider-factory.ts` | 2d | 实现 Docker/MicroVM Provider 的 `hibernate`/`recycle` 方法 |
+| S4-5 | 模型选择（管理面） | `opencode-client.ts`、管理面 | 1d | 管理员为不同场景指定 Provider + Model（成本控制），封装发消息时传 `providerID`/`modelID` |
+
+### 技术注意事项
+
+1. **S1-1 是一切多用户功能的前置条件。** 在它完成之前，所有涉及 OpenCode 调用的新功能都只能在单用户模式下测试。建议第一天就开始改。
+
+2. **自定义工具和 Plugin 的开发不需要改 Agent Terminal 代码。** 它们是放在沙箱 `.opencode/` 目录下的独立文件，通过技能安装流程下发即可。可以安排业务方同步编写投顾 Prompt 和工具定义。
+
+3. **MCP Server 是独立服务。** 投研知识库、行情数据等 MCP Server 的开发与 Agent Terminal 主线并行，只要约定好 MCP 协议接口即可。
+
+4. **前端工作量集中在 Sprint 2 和 Sprint 3。** 工具执行面板、Agent 选择器、MCP 管理页是三个主要的新前端组件。建议前端同学从 Sprint 1 开始做 UI 设计。
+
+5. **放弃的能力不需要主动屏蔽。** OpenCode 内部的 IDE 类工具（edit/write/grep 等）仍然在沙箱里正常工作，Agent 会根据任务自动选用。只是不需要在 Agent Terminal 层做额外的 UI 和 API 暴露。
+
+---
+
 ## 关键风险提示
 
 | 风险 | 影响 | 缓解措施 |
 |------|------|----------|
-| Per-user directory 未对齐 (#99/#100) | 多用户数据交叉 | **P0 修复**：重构 `opencode-client.ts`，从 `SandboxManager` 动态获取用户 directory |
+| Per-user directory 未对齐 (#99/#100) | 多用户数据交叉 | **S1-1 最高优先级修复**：重构 `opencode-client.ts`，从 `SandboxManager` 动态获取用户 directory |
 | MCP OAuth 缺失 (#51) | 无法接入 OAuth 保护的企业数据源 | P2 补齐，短期用内网 Token 方案绕过 |
-| 工具执行不可见 (#68) | 顾问不信任 Agent、审计无法追溯 | P1 开发前端工具执行面板 |
-| 消息无分页 (#9) | 长对话卡顿 | P1 补齐，透传 cursor 参数即可 |
+| 工具执行不可见 (#68) | 顾问不信任 Agent、审计无法追溯 | **S2-2** 开发前端工具执行面板 |
+| 消息无分页 (#9) | 长对话卡顿 | **S1-2** 补齐，透传 cursor 参数即可 |
+| 合规输出过滤缺失 | 不当话术流出 | **S4-1** 通过 Plugin hook 实现输出过滤 |
+| trace_id 未贯穿 | 审计链路断裂 | **S4-2** 利用 Plugin chat.headers 注入 |
