@@ -1,5 +1,5 @@
 import { execSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, unlinkSync, copyFileSync } from "node:fs";
 import path from "node:path";
 
 const ports = [3000, 8080, 4096, 5173, 5174, 5175, 5176];
@@ -87,6 +87,7 @@ process.on("uncaughtException", (error) => {
 });
 
 const workspaceDir = process.cwd();
+const rootEnvPath = path.join(workspaceDir, ".env");
 const apiEnvPath = path.join(workspaceDir, "apps/api/.env");
 const hasApiEnv = existsSync(apiEnvPath);
 
@@ -96,6 +97,36 @@ if (!hasApiEnv) {
 }
 
 cleanupPorts();
+
+// Health-check OpenCode DB; reset if foreign-key integrity is broken.
+const opencodeDbPath =
+  process.env.OPENCODE_DB || path.join(workspaceDir, ".opencode-e2e.db");
+if (existsSync(opencodeDbPath)) {
+  try {
+    const out = execSync(`sqlite3 "${opencodeDbPath}" "PRAGMA foreign_key_check;"`, {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5000,
+    })
+      .toString()
+      .trim();
+    if (out) {
+      console.warn(
+        `[db-check] Foreign-key violations detected in ${opencodeDbPath}. Resetting...`,
+      );
+      const backupPath = `${opencodeDbPath}.bak.${Date.now()}`;
+      copyFileSync(opencodeDbPath, backupPath);
+      for (const suffix of ["", "-shm", "-wal"]) {
+        try { unlinkSync(opencodeDbPath + suffix); } catch {}
+      }
+      console.log(`[db-check] Backed up to ${backupPath}, DB will be recreated on startup.`);
+    } else {
+      console.log("[db-check] OpenCode DB integrity OK.");
+    }
+  } catch (e) {
+    console.warn(`[db-check] Could not verify DB integrity (${e.message}). Proceeding anyway.`);
+  }
+}
+
 console.log("Starting OpenCode + API + Web with auto-clean...");
 
 const defaultSkillsCatalog = path.join(workspaceDir, "apps/api/fixtures/skills-catalog");
@@ -121,10 +152,13 @@ const envForProxy = {
   OPENCODE_DIRECTORY: opencodeDirectory,
 };
 
+const sourceEnvCmd = existsSync(rootEnvPath)
+  ? `set -a; source "${rootEnvPath}"; source "${apiEnvPath}"; set +a;`
+  : `set -a; source "${apiEnvPath}"; set +a;`;
 startService(
   "opencode",
   "zsh",
-  ["-lc", `set -a; source "${apiEnvPath}"; set +a; opencode serve --hostname 127.0.0.1 --port 4096`],
+  ["-lc", `${sourceEnvCmd} opencode serve --hostname 127.0.0.1 --port 4096`],
   { env: sharedEnv },
 );
 startService("proxy", "npm", ["run", "dev", "-w", "proxy"], { env: envForProxy });

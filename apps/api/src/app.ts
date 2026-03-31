@@ -21,7 +21,7 @@ import {
   type OpencodeClientConfig,
 } from './opencode-client.js'
 import { opencodeListSessionMessages } from './opencode-messages.js'
-import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
+import { opencodeMcpAdd, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
 import type { SkillsService } from './skills-service.js'
 import type { McpRegistry } from './mcp-registry.js'
 import type { SqliteMcpRegistry } from './sqlite-mcp-registry.js'
@@ -93,6 +93,53 @@ export function generateSessionTitle(userMessage: string, assistantReply: string
 function shouldAutoTitle(title: string): boolean {
   const t = title.trim()
   return t === '新会话' || /^会话\s/.test(t)
+}
+
+type McpAddInput =
+  | { name: string; mode: 'remote'; url: string }
+  | { name: string; mode: 'stdio'; command: string; args: string[]; env: Record<string, string> }
+
+function parseMcpAddInput(body: unknown): McpAddInput | { error: string } {
+  const o = body as Record<string, unknown> | null
+  if (!o || typeof o !== 'object') return { error: 'invalid json' }
+
+  const fromFlatName = typeof o.name === 'string' ? o.name.trim() : ''
+  const fromFlatUrl = typeof o.url === 'string' ? o.url.trim() : ''
+  const fromFlatCommand = typeof o.command === 'string' ? o.command.trim() : ''
+  const fromFlatArgs = Array.isArray(o.args) ? o.args.filter((x): x is string => typeof x === 'string') : []
+  const fromFlatEnvRaw = o.env && typeof o.env === 'object' ? (o.env as Record<string, unknown>) : {}
+  const fromFlatEnv = Object.fromEntries(
+    Object.entries(fromFlatEnvRaw).filter((pair): pair is [string, string] => typeof pair[1] === 'string'),
+  )
+
+  let name = fromFlatName
+  let url = fromFlatUrl
+  let command = fromFlatCommand
+  let args = fromFlatArgs
+  let env = fromFlatEnv
+
+  if (!name && o.mcpServers && typeof o.mcpServers === 'object') {
+    const servers = o.mcpServers as Record<string, unknown>
+    const entries = Object.entries(servers)
+    if (entries.length !== 1) return { error: 'mcpServers must include exactly one server' }
+    const [serverName, serverCfg] = entries[0]!
+    if (!serverCfg || typeof serverCfg !== 'object') return { error: 'invalid mcp server config' }
+    const cfg = serverCfg as Record<string, unknown>
+    name = serverName.trim()
+    url = typeof cfg.url === 'string' ? cfg.url.trim() : ''
+    command = typeof cfg.command === 'string' ? cfg.command.trim() : ''
+    args = Array.isArray(cfg.args) ? cfg.args.filter((x): x is string => typeof x === 'string') : []
+    const envRaw = cfg.env && typeof cfg.env === 'object' ? (cfg.env as Record<string, unknown>) : {}
+    env = Object.fromEntries(
+      Object.entries(envRaw).filter((pair): pair is [string, string] => typeof pair[1] === 'string'),
+    )
+  }
+
+  if (!name) return { error: 'name required' }
+  if (url && command) return { error: 'provide either url or command, not both' }
+  if (url) return { name, mode: 'remote', url }
+  if (command) return { name, mode: 'stdio', command, args, env }
+  return { error: 'url or command required' }
 }
 
 export function createApp(store: SessionStore | SqliteSessionStore, hub: SessionSseHub, skills: SkillsService, mcp: McpRegistry | SqliteMcpRegistry, sseBridge: OpencodeSseBridge | null = null, opts?: CreateAppOptions, sandboxMgr?: SandboxManager, db?: DB) {
@@ -729,13 +776,30 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       try {
         const fromConfig = await opencodeMcpListServers(cfg)
         const shadow = mcp.list(userId)
-        const byName = new Map<string, { id: string; name: string; url: string; created_at: string; opencode_status?: string }>()
+        const byName = new Map<
+          string,
+          {
+            id: string
+            name: string
+            url: string
+            created_at: string
+            opencode_status?: string
+            transport?: 'remote' | 'stdio'
+            command?: string
+            args?: string[]
+            env?: Record<string, string>
+          }
+        >()
         for (const s of shadow) {
           byName.set(s.name, {
             id: s.id,
             name: s.name,
             url: s.url,
             created_at: s.created_at,
+            transport: s.transport,
+            command: s.command,
+            args: s.args,
+            env: s.env,
           })
         }
         for (const s of fromConfig) {
@@ -743,6 +807,10 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
           if (cur) {
             cur.opencode_status = s.opencode_status
             if (!cur.url) cur.url = s.url
+            if (!cur.transport) cur.transport = s.transport
+            if (!cur.command) cur.command = s.command
+            if (!cur.args?.length) cur.args = s.args
+            if (!cur.env || Object.keys(cur.env).length === 0) cur.env = s.env
           } else {
             byName.set(s.name, s)
           }
@@ -764,25 +832,48 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     } catch {
       return err(c, 400, 'INVALID_BODY', 'invalid json')
     }
-    const o = body as { name?: unknown; url?: unknown }
-    if (typeof o.name !== 'string' || !o.name.trim()) {
-      return err(c, 400, 'INVALID_BODY', 'name required')
-    }
-    if (typeof o.url !== 'string' || !o.url.trim()) {
-      return err(c, 400, 'INVALID_BODY', 'url required')
-    }
+    const parsed = parseMcpAddInput(body)
+    if ('error' in parsed) return err(c, 400, 'INVALID_BODY', parsed.error)
     const cfg = userOpencodeConfig(userId)
     if (cfg) {
       try {
-        await opencodeMcpAddRemote(cfg, o.name.trim(), o.url.trim())
-        const row = mcp.upsertShadow(userId, o.name.trim(), o.url.trim())
-        return c.json({ server: row, trace_id: c.get('traceId') }, 201)
+        const mcpConfig =
+          parsed.mode === 'remote'
+            ? { type: 'remote' as const, url: parsed.url, oauth: false }
+            : { type: 'stdio' as const, command: parsed.command, args: parsed.args, env: parsed.env }
+        await opencodeMcpAdd(cfg, parsed.name, mcpConfig)
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
+        if (msg.includes('FOREIGN KEY') || msg.includes('SQLITE_CONSTRAINT')) {
+          console.error(`[mcp] OpenCode DB constraint error adding "${parsed.name}": ${msg}`)
+          return err(c, 502, 'OPENCODE_DB_CORRUPT', `OpenCode database integrity error — try restarting the dev environment: ${msg}`)
+        }
         return err(c, 502, 'OPENCODE_MCP_ADD_FAILED', msg)
       }
+      try {
+        const shadowConfig =
+          parsed.mode === 'remote'
+            ? parsed.url
+            : { command: parsed.command, args: parsed.args, env: parsed.env }
+        const row = mcp.upsertShadow(userId, parsed.name, shadowConfig)
+        return c.json({ server: row, trace_id: c.get('traceId') }, 201)
+      } catch (e) {
+        console.error(`[mcp] Shadow registry upsert failed for "${parsed.name}":`, e)
+        return c.json({
+          server: { id: parsed.name, name: parsed.name, url: parsed.mode === 'remote' ? parsed.url : '', created_at: new Date().toISOString() },
+          warning: 'MCP registered in OpenCode but local shadow record failed — list may be stale until next sync',
+          trace_id: c.get('traceId'),
+        }, 201)
+      }
     }
-    const row = mcp.add(userId, o.name, o.url)
+    const row =
+      parsed.mode === 'remote'
+        ? mcp.add(userId, parsed.name, parsed.url)
+        : mcp.add(userId, parsed.name, {
+            command: parsed.command,
+            args: parsed.args,
+            env: parsed.env,
+          })
     return c.json({ server: row, trace_id: c.get('traceId') }, 201)
   })
 
