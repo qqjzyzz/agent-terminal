@@ -349,3 +349,52 @@ export async function opencodeAbortSession(
 ): Promise<void> {
   await opencodePostEmpty(cfg, `/session/${encodeURIComponent(sessionId)}/abort`)
 }
+
+/**
+ * Build a per-user OpencodeClientConfig by overlaying the user's sandbox binding
+ * on top of the global config. Falls back to the global config if no binding exists.
+ */
+export function resolveUserOpencodeConfig(
+  globalCfg: OpencodeClientConfig,
+  binding: { opencode_base_url: string | null; opencode_directory: string | null } | null,
+): OpencodeClientConfig {
+  if (!binding) return globalCfg
+  return {
+    ...globalCfg,
+    baseUrl: (binding.opencode_base_url || globalCfg.baseUrl).replace(/\/$/, ''),
+    directory: binding.opencode_directory || globalCfg.directory,
+  }
+}
+
+/** Summarize a session's context (for long conversations hitting token limits). */
+export async function opencodeSummarize(
+  cfg: OpencodeClientConfig,
+  sessionId: string,
+): Promise<{ ok: boolean }> {
+  await opencodePostEmpty(cfg, `/session/${encodeURIComponent(sessionId)}/summarize`)
+  return { ok: true }
+}
+
+/** Revert the last assistant turn in a session. */
+export async function opencodeRevertMessage(
+  cfg: OpencodeClientConfig,
+  sessionId: string,
+): Promise<unknown> {
+  return opencodeJson(cfg, 'POST', `/session/${encodeURIComponent(sessionId)}/message/revert`)
+}
+
+/** Undo the most recent revert in a session. */
+export async function opencodeUnrevertMessage(
+  cfg: OpencodeClientConfig,
+  sessionId: string,
+): Promise<unknown> {
+  return opencodeJson(cfg, 'POST', `/session/${encodeURIComponent(sessionId)}/message/unrevert`)
+}
+
+/** Reconnect a disconnected MCP server by name. */
+export async function opencodeMcpConnect(
+  cfg: OpencodeClientConfig,
+  serverName: string,
+): Promise<void> {
+  await opencodePostEmpty(cfg, `/mcp/${encodeURIComponent(serverName)}/connect`)
+}

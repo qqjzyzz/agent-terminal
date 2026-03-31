@@ -32,6 +32,7 @@ export class OpencodeSseBridge {
   private sessionMap = new Map<string, SessionMapping>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempt = 0
+  private lastConnectLogAt = 0
 
   constructor(
     private cfg: OpencodeClientConfig,
@@ -99,7 +100,11 @@ export class OpencodeSseBridge {
           return
         }
         this.reconnectAttempt = 0
-        console.log('opencode SSE bridge connected')
+        const now = Date.now()
+        if (now - this.lastConnectLogAt > 30_000) {
+          console.log('opencode SSE bridge connected')
+          this.lastConnectLogAt = now
+        }
 
         const reader = res.body.getReader()
         const decoder = new TextDecoder()

@@ -1,6 +1,6 @@
 ---
 name: demo-skill
-description: 演示用技能（M2 本地 catalog fixture）
+description: 演示用技能（本地 catalog 测试用）
 ---
 
 # Demo skill

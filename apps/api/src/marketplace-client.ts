@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { execFile as execFileCb } from 'node:child_process'
+import { promisify } from 'node:util'
 
-const DEFAULT_MARKETPLACE_URL = 'https://agentskillhub.dev'
 const FETCH_TIMEOUT = 15_000
+const execFile = promisify(execFileCb)
 
 function safePathUnder(baseDir: string, relPath: string): string | null {
   if (!relPath || path.isAbsolute(relPath)) return null
@@ -72,19 +74,33 @@ function relevanceScore(skill: MarketplaceSearchResult, queryLower: string): num
 }
 
 /**
- * HTTP client for the external AI Marketplace (Agent Skills Hub).
+ * HTTP client for the internal AI Marketplace.
  * Maps to the "AI Marketplace" box in the architecture diagram (External Services layer).
- * In production, swap `baseUrl` to the internal Git-backed marketplace.
+ * Base URL must be provided via `SKILLS_MARKETPLACE_URL` environment variable.
  */
 export class MarketplaceClient {
   private readonly baseUrl: string
+  private readonly smitheryRunner: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }>
 
-  constructor(baseUrl?: string) {
-    this.baseUrl = (baseUrl ?? DEFAULT_MARKETPLACE_URL).replace(/\/$/, '')
+  constructor(
+    baseUrl: string,
+    smitheryRunner?: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }>,
+  ) {
+    this.baseUrl = baseUrl.replace(/\/$/, '')
+    this.smitheryRunner = smitheryRunner ?? defaultSmitheryRunner
   }
 
   get enabled(): boolean {
     return !!this.baseUrl
+  }
+
+  private get isSmithery(): boolean {
+    try {
+      const u = new URL(this.baseUrl)
+      return /(^|\.)smithery\.ai$/i.test(u.hostname)
+    } catch {
+      return false
+    }
   }
 
   async search(query: string, limit = 10): Promise<MarketplaceSearchOutcome> {
@@ -102,11 +118,59 @@ export class MarketplaceClient {
       }
     }
 
-    const requestedUrl = `${this.baseUrl}/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=${Math.min(limit, 10)}`
+    const requestedUrl = this.isSmithery
+      ? `smithery-cli: skill search "${trimmed}" --limit ${Math.min(limit, 10)}`
+      : `${this.baseUrl}/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=${Math.min(limit, 10)}`
     const metaBase = {
       base_url: this.baseUrl,
       requested_url: requestedUrl,
     } as const
+
+    if (this.isSmithery) {
+      try {
+        const out = await this.smitheryRunner([
+          '--json',
+          'skill',
+          'search',
+          '--limit',
+          String(Math.min(limit, 10)),
+          '--',
+          trimmed,
+        ])
+        const parsed = extractSmitherySearchPayload(out.stdout)
+        const results = (parsed.skills ?? [])
+          .map((s) => ({
+            slug: s.slug?.trim() ?? '',
+            owner: s.namespace?.trim() ?? '',
+            name: (s.displayName?.trim() || s.slug?.trim() || '') ?? '',
+            description: s.description ?? '',
+            source_repo: s.qualifiedName ?? s.url ?? '',
+            total_installs: Number.isFinite(s.stars) ? Number(s.stars) : 0,
+          }))
+          .filter((s) => s.slug)
+        return {
+          results,
+          meta: {
+            ...metaBase,
+            contacted: true,
+            http_status: 200,
+            error: null,
+          },
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        console.error('[marketplace] smithery search failed:', msg, trimmed)
+        return {
+          results: [],
+          meta: {
+            ...metaBase,
+            contacted: true,
+            http_status: null,
+            error: `smithery_cli_failed: ${msg}`,
+          },
+        }
+      }
+    }
 
     try {
       const resp = await fetch(requestedUrl, {
@@ -202,6 +266,30 @@ export class MarketplaceClient {
 
   async getSkillDetail(owner: string, slug: string): Promise<MarketplaceSkillDetail | null> {
     if (!owner || !slug) return null
+    if (this.isSmithery) {
+      try {
+        const qn = `${owner}/${slug}`
+        const out = await this.smitheryRunner(['--json', 'skill', 'view', qn])
+        const skillMd = out.stdout.trim()
+        if (!skillMd) return null
+        return {
+          slug,
+          owner,
+          name: slug,
+          description: '',
+          source_repo: qn,
+          skill_path: slug,
+          default_branch: 'main',
+          skill_md_raw: skillMd.endsWith('\n') ? skillMd : `${skillMd}\n`,
+          file_manifest: [{ path: 'SKILL.md', size: skillMd.length }],
+          latest_version: null,
+          commit_sha: null,
+        }
+      } catch (e) {
+        console.error('[marketplace] smithery getSkillDetail failed:', e instanceof Error ? e.message : e)
+        return null
+      }
+    }
     try {
       const url = `${this.baseUrl}/api/v1/u/${encodeURIComponent(owner)}/skills/${encodeURIComponent(slug)}`
       const resp = await fetch(url, {
@@ -250,62 +338,110 @@ export class MarketplaceClient {
 
   /**
    * Download skill files to destDir.
-   * Architecture flow: AI Marketplace → git clone → Skills 服务 → upload → .claude/skills/
-   * Implementation: API detail (skillMdRaw) → write to disk; fallback to GitHub raw content.
+   * Architecture flow: AI Marketplace → Skills 服务 → upload → .claude/skills/
+   * Fetches skill content entirely from the internal marketplace API.
    */
   async downloadToDir(
     owner: string,
     slug: string,
-    sourceRepo: string,
+    _sourceRepo: string,
     destDir: string,
   ): Promise<{ ok: boolean; files: string[]; error?: string }> {
     const detail = await this.getSkillDetail(owner, slug)
 
-    if (detail?.skill_md_raw) {
-      await fs.mkdir(destDir, { recursive: true })
-      await fs.writeFile(path.join(destDir, 'SKILL.md'), detail.skill_md_raw, 'utf8')
-      const files = ['SKILL.md']
+    if (!detail?.skill_md_raw) {
+      return { ok: false, files: [], error: 'could not download skill content from marketplace' }
+    }
 
-      if (detail.file_manifest.length > 1 && sourceRepo) {
-        for (const f of detail.file_manifest) {
-          if (f.path === 'SKILL.md') continue
-          try {
-            const rawUrl = `https://raw.githubusercontent.com/${sourceRepo}/${detail.default_branch}/${detail.skill_path}/${f.path}`
-            const resp = await fetch(rawUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
-            if (resp.ok) {
-              const content = await resp.text()
-              const filePath = safePathUnder(destDir, f.path)
-              if (!filePath) continue
-              await fs.mkdir(path.dirname(filePath), { recursive: true })
-              await fs.writeFile(filePath, content, 'utf8')
-              files.push(f.path)
-            }
-          } catch {
-            /* supplementary file download is best-effort */
+    await fs.mkdir(destDir, { recursive: true })
+    await fs.writeFile(path.join(destDir, 'SKILL.md'), detail.skill_md_raw, 'utf8')
+    const files = ['SKILL.md']
+
+    if (detail.file_manifest.length > 1) {
+      for (const f of detail.file_manifest) {
+        if (f.path === 'SKILL.md') continue
+        try {
+          const fileUrl = `${this.baseUrl}/api/v1/u/${encodeURIComponent(owner)}/skills/${encodeURIComponent(slug)}/files/${encodeURIComponent(f.path)}`
+          const resp = await fetch(fileUrl, {
+            headers: { Accept: 'application/octet-stream' },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT),
+          })
+          if (resp.ok) {
+            const content = await resp.text()
+            const filePath = safePathUnder(destDir, f.path)
+            if (!filePath) continue
+            await fs.mkdir(path.dirname(filePath), { recursive: true })
+            await fs.writeFile(filePath, content, 'utf8')
+            files.push(f.path)
           }
+        } catch {
+          /* supplementary file download is best-effort */
         }
       }
-      return { ok: true, files }
     }
+    return { ok: true, files }
+  }
+}
 
-    // Fallback: GitHub raw content download (equivalent to git clone + extract)
-    if (sourceRepo) {
-      const branch = detail?.default_branch ?? 'main'
-      const skillPath = detail?.skill_path ?? slug
-      try {
-        const rawUrl = `https://raw.githubusercontent.com/${sourceRepo}/${branch}/${skillPath}/SKILL.md`
-        const resp = await fetch(rawUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
-        if (resp.ok) {
-          const content = await resp.text()
-          await fs.mkdir(destDir, { recursive: true })
-          await fs.writeFile(path.join(destDir, 'SKILL.md'), content, 'utf8')
-          return { ok: true, files: ['SKILL.md'] }
-        }
-      } catch {
-        /* fall through */
-      }
+type SmitherySkillSearchPayload = {
+  skills?: Array<{
+    slug?: string
+    namespace?: string
+    displayName?: string
+    description?: string
+    qualifiedName?: string
+    url?: string
+    stars?: number
+  }>
+}
+
+function extractSmitherySearchPayload(stdout: string): SmitherySkillSearchPayload {
+  const lines = stdout
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+
+  // Try single-line JSON first (most common).
+  const jsonLine = [...lines].reverse().find((l) => l.startsWith('{') && l.endsWith('}'))
+  if (jsonLine) {
+    try {
+      const parsed = JSON.parse(jsonLine) as SmitherySkillSearchPayload
+      if (Array.isArray(parsed.skills)) return parsed
+    } catch { /* fall through to multi-line attempt */ }
+  }
+
+  // Accumulate from the last '{' to the last '}' for multi-line / pretty-printed JSON.
+  const lastOpen = stdout.lastIndexOf('{')
+  const lastClose = stdout.lastIndexOf('}')
+  if (lastOpen !== -1 && lastClose > lastOpen) {
+    try {
+      const parsed = JSON.parse(stdout.slice(lastOpen, lastClose + 1)) as SmitherySkillSearchPayload
+      if (Array.isArray(parsed.skills)) return parsed
+    } catch { /* fall through */ }
+  }
+
+  throw new Error('smithery search returned no valid JSON payload')
+}
+
+async function defaultSmitheryRunner(args: string[]): Promise<{ stdout: string; stderr: string; code: number }> {
+  const invoke = async (command: string, commandArgs: string[]) => {
+    const out = await execFile(command, commandArgs, {
+      timeout: FETCH_TIMEOUT,
+      maxBuffer: 2 * 1024 * 1024,
+      encoding: 'utf8',
+    })
+    return {
+      stdout: out.stdout,
+      stderr: out.stderr,
+      code: 0,
     }
+  }
 
-    return { ok: false, files: [], error: 'could not download skill content from marketplace or source repo' }
+  try {
+    return await invoke('smithery', args)
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT') throw err
+    return await invoke('npx', ['@smithery/cli', ...args])
   }
 }

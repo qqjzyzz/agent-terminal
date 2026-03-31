@@ -22,9 +22,9 @@ function sanitizeSkillRef(raw: string): string | null {
  * When `opencodeWorkspaceDir` is set, install/sync write under
  * `<workspace>/.claude/skills/` (OpenCode discovery).
  *
- * Marketplace integration: when a MarketplaceClient is provided, supports
- * searching the external AI Marketplace and installing skills from it
- * (architecture: AI Marketplace → git clone → Skills 服务 → upload → .claude/skills/).
+ * AI Marketplace integration: when a MarketplaceClient is provided, supports
+ * searching the internal AI Marketplace and installing skills from it
+ * (architecture: AI Marketplace → Skills 服务 → upload → .claude/skills/).
  */
 export class SkillsService {
   constructor(
@@ -153,7 +153,7 @@ export class SkillsService {
     return out.sort((a, b) => a.skill_ref.localeCompare(b.skill_ref))
   }
 
-  /** Search the external AI Marketplace (server-side fetch to Hub origin). */
+  /** Search the internal AI Marketplace. */
   async searchMarketplace(query: string, limit = 10): Promise<MarketplaceSearchOutcome> {
     if (!this.marketplace?.enabled) {
       return {
@@ -200,7 +200,7 @@ export class SkillsService {
   /**
    * Install a skill. Supports two sources:
    * - `source === 'local'` (default): install from local SKILLS_GIT_BASE catalog
-   * - `source === 'marketplace'`: download from AI Marketplace (Agent Skills Hub)
+   * - `source === 'marketplace'`: download from AI Marketplace (internal)
    */
   async install(
     sandboxId: string,
@@ -260,8 +260,8 @@ export class SkillsService {
   }
 
   /**
-   * Install from AI Marketplace.
-   * Architecture: AI Marketplace → (git clone) → Skills 服务 → upload SKILL.md → .claude/skills/
+   * Install from internal AI Marketplace.
+   * Architecture: AI Marketplace → Skills 服务 → upload SKILL.md → .claude/skills/
    */
   private async installFromMarketplace(
     sandboxId: string,

@@ -85,6 +85,19 @@ describe('SqliteMcpRegistry', () => {
     expect(reg.list('u1')).toHaveLength(1)
   })
 
+  it('adds stdio server config', () => {
+    const reg = makeRegistry()
+    const row = reg.add('u1', 'amap-maps', {
+      command: 'npx',
+      args: ['-y', '@amap/amap-maps-mcp-server'],
+      env: { AMAP_MAPS_API_KEY: 'test-key' },
+    })
+    expect(row.transport).toBe('stdio')
+    expect(row.command).toBe('npx')
+    expect(row.args).toEqual(['-y', '@amap/amap-maps-mcp-server'])
+    expect(row.env).toEqual({ AMAP_MAPS_API_KEY: 'test-key' })
+  })
+
   it('empty user returns empty list', () => {
     const reg = makeRegistry()
     expect(reg.list('nobody')).toEqual([])
@@ -124,6 +137,17 @@ describe('SqliteMcpRegistry', () => {
     expect(result.missing_local).toHaveLength(0)
     expect(result.missing_sandbox).toHaveLength(0)
     expect(result.url_mismatch).toHaveLength(0)
+  })
+
+  it('checkConsistency ignores local stdio entries', () => {
+    const reg = makeRegistry()
+    reg.add('u1', 'amap-maps', {
+      command: 'npx',
+      args: ['-y', '@amap/amap-maps-mcp-server'],
+      env: { AMAP_MAPS_API_KEY: 'test-key' },
+    })
+    const result = reg.checkConsistency('u1', [])
+    expect(result.missing_sandbox).toHaveLength(0)
   })
 
   it('writes audit log on add/remove', () => {

@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CopilotChat } from '@copilotkit/react-ui'
-import { useCopilotContext } from '@copilotkit/react-core'
 import { apiHeaders, apiUrl, SSE_ACCESS_TOKEN } from './api-config.js'
 
 type SessionRow = { session_id: string; title: string; created_at: string; sandbox_id: string }
 type MessageRow = { message_id: string; role: string; content: string; created_at: string }
-type CatalogRow = { skill_ref: string; name: string; description: string }
 type InstalledSkill = {
   skill_id: string
   name: string
@@ -24,8 +21,23 @@ type MarketplaceResult = {
 }
 type PendingPerm = { request_id: string; tool_name: string; reason: string; session_id: string }
 type MessageDoneEvent = { role?: string; content?: string; session_id?: string; trace_id?: string }
+type ThemeMode = 'dark' | 'light'
+type McpServer = {
+  id: string
+  name: string
+  url: string
+  created_at: string
+  opencode_status?: string
+  transport?: 'remote' | 'stdio'
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+}
+type McpMode = 'remote' | 'stdio' | 'json'
+type SettingsTab = 'skills' | 'mcp'
 
 const MESSAGE_WINDOW_STEP = 120
+const SESSION_CACHE_MAX = 20
 
 async function parseApiError(r: Response): Promise<string> {
   try {
@@ -36,12 +48,15 @@ async function parseApiError(r: Response): Promise<string> {
   }
 }
 
-type ChatMode = 'custom' | 'copilotkit'
-
 export function App() {
-  const { setThreadId } = useCopilotContext()
-  const [chatMode, setChatMode] = useState<ChatMode>('custom')
-  const [copilotChatKey, setCopilotChatKey] = useState(() => crypto.randomUUID())
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('at-theme')
+      return saved === 'light' ? 'light' : 'dark'
+    } catch {
+      return 'dark'
+    }
+  })
   const [sessions, setSessions] = useState<SessionRow[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [messages, setMessages] = useState<MessageRow[]>([])
@@ -49,16 +64,29 @@ export function App() {
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState('')
   const [aborting, setAborting] = useState(false)
-  const [sandbox, setSandbox] = useState('')
   const [status, setStatus] = useState('')
-  const [catalog, setCatalog] = useState<CatalogRow[]>([])
-  const [installRef, setInstallRef] = useState('')
   const [installed, setInstalled] = useState<InstalledSkill[]>([])
-  const [agentsPreview, setAgentsPreview] = useState('')
   const [pendingPerm, setPendingPerm] = useState<PendingPerm | null>(null)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([])
+  const [mcpName, setMcpName] = useState('')
+  const [mcpUrl, setMcpUrl] = useState('')
+  const [mcpMode, setMcpMode] = useState<McpMode>('remote')
+  const [mcpCommand, setMcpCommand] = useState('npx')
+  const [mcpArgsText, setMcpArgsText] = useState('["-y", "@amap/amap-maps-mcp-server"]')
+  const [mcpEnvText, setMcpEnvText] = useState('{\n  "AMAP_MAPS_API_KEY": "api_key"\n}')
+  const [mcpJsonText, setMcpJsonText] = useState('')
+  const [mcpBusy, setMcpBusy] = useState(false)
   const esRef = useRef<EventSource | null>(null)
   const sseRetryTimerRef = useRef<number | null>(null)
   const activeIdRef = useRef<string | null>(null)
+  const loadSessionAbortRef = useRef<AbortController | null>(null)
+  const mktSearchAbortRef = useRef<AbortController | null>(null)
+  const sessionMessagesCacheRef = useRef<Map<string, MessageRow[]>>(new Map())
+
+  // Settings modal state
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('skills')
 
   // Marketplace state
   const [mktQuery, setMktQuery] = useState('')
@@ -69,18 +97,20 @@ export function App() {
   const appendMessage = useCallback((row: MessageRow) => {
     setMessages((prev) => [...prev, row])
   }, [])
-
   useEffect(() => {
     activeIdRef.current = activeId
   }, [activeId])
 
-  const refreshSessions = useCallback(async (options?: { silent?: boolean }) => {
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    try { window.localStorage.setItem('at-theme', theme) } catch { /* Safari private mode */ }
+  }, [theme])
+
+  const refreshSessions = useCallback(async () => {
     const r = await fetch(apiUrl('/api/v1/sessions'), { headers: apiHeaders() })
     if (!r.ok) {
-      if (!options?.silent) {
-        setSessions([])
-        setStatus(`会话列表加载失败: ${await parseApiError(r)}`)
-      }
+      setSessions([])
+      setStatus(`会话列表加载失败: ${await parseApiError(r)}`)
       return
     }
     const j = (await r.json()) as { sessions: SessionRow[] }
@@ -88,78 +118,71 @@ export function App() {
   }, [])
 
   const loadSession = useCallback(async (id: string): Promise<MessageRow[] | null> => {
-    const r = await fetch(apiUrl(`/api/v1/sessions/${id}`), { headers: apiHeaders() })
-    if (!r.ok) {
-      try {
-        const j = (await r.json()) as { message?: string; code?: string }
-        setStatus(`加载会话失败 (${r.status}): ${j.message ?? j.code ?? r.statusText}`)
-      } catch {
-        setStatus(`加载会话失败: HTTP ${r.status}`)
+    const cached = sessionMessagesCacheRef.current.get(id)
+    if (cached) {
+      setMessages(cached)
+      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
+    }
+
+    loadSessionAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadSessionAbortRef.current = controller
+
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${id}`), {
+        headers: apiHeaders(),
+        signal: controller.signal,
+      })
+      if (!r.ok) {
+        try {
+          const j = (await r.json()) as { message?: string; code?: string }
+          setStatus(`加载会话失败 (${r.status}): ${j.message ?? j.code ?? r.statusText}`)
+        } catch {
+          setStatus(`加载会话失败: HTTP ${r.status}`)
+        }
+        return null
       }
+      const j = (await r.json()) as { messages: MessageRow[] }
+      const rows = Array.isArray(j.messages) ? j.messages : []
+      sessionMessagesCacheRef.current.set(id, rows)
+      setMessages(rows)
+      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
+      return rows
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return null
+      setStatus('加载会话失败: 网络错误')
       return null
     }
-    const j = (await r.json()) as { messages: MessageRow[] }
-    setMessages(j.messages)
-    setVisibleMsgCount(MESSAGE_WINDOW_STEP)
-    return j.messages
   }, [])
 
   const refreshSkills = useCallback(async () => {
-    const [c, s] = await Promise.all([
-      fetch(apiUrl('/api/v1/skills/catalog'), { headers: apiHeaders() }),
-      fetch(apiUrl('/api/v1/skills'), { headers: apiHeaders() }),
-    ])
-    if (!c.ok || !s.ok) {
-      setCatalog([])
+    const s = await fetch(apiUrl('/api/v1/skills'), { headers: apiHeaders() })
+    if (!s.ok) {
       setInstalled([])
-      setAgentsPreview('')
-      const err = !c.ok ? await parseApiError(c) : await parseApiError(s)
-      setStatus(`技能信息加载失败: ${err}`)
+      setStatus(`技能信息加载失败: ${await parseApiError(s)}`)
       return
     }
-    const cj = (await c.json()) as { catalog: CatalogRow[] }
-    const sj = (await s.json()) as { installed: InstalledSkill[]; agents_md: string }
-    const catalogRows = Array.isArray(cj.catalog) ? cj.catalog : []
+    const sj = (await s.json()) as { installed: InstalledSkill[] }
     const installedRows = Array.isArray(sj.installed) ? sj.installed : []
-    const agentsMd = typeof sj.agents_md === 'string' ? sj.agents_md : ''
-    setCatalog(catalogRows)
     setInstalled(installedRows)
-    setAgentsPreview(agentsMd.slice(0, 400) + (agentsMd.length > 400 ? '…' : ''))
-    setInstallRef((prev) => prev || catalogRows[0]?.skill_ref || '')
+  }, [])
+
+  const refreshMcpServers = useCallback(async () => {
+    const r = await fetch(apiUrl('/api/v1/mcp/servers'), { headers: apiHeaders() })
+    if (!r.ok) {
+      setMcpServers([])
+      setStatus(`MCP 列表加载失败: ${await parseApiError(r)}`)
+      return
+    }
+    const j = (await r.json()) as { servers: McpServer[] }
+    setMcpServers(Array.isArray(j.servers) ? j.servers : [])
   }, [])
 
   useEffect(() => {
-    void (async () => {
-      const r = await fetch(apiUrl('/api/v1/me/sandbox'), { headers: apiHeaders() })
-      if (!r.ok) {
-        setSandbox('未连通')
-        setStatus(`沙箱状态获取失败: ${await parseApiError(r)}`)
-        return
-      }
-      const j = (await r.json()) as {
-        sandbox_id: string
-        status: string
-        note?: string
-        opencode_reachable?: boolean
-        opencode_version?: string
-      }
-      let line = `${j.sandbox_id} (${j.status})`
-      if (j.opencode_version) line += ` · OpenCode ${j.opencode_version}`
-      if (j.status === 'opencode' && j.opencode_reachable === false) line += ' · 健康检查未通过'
-      setSandbox(line)
-    })()
     void refreshSessions()
     void refreshSkills()
-  }, [refreshSessions, refreshSkills])
-
-  useEffect(() => {
-    if (chatMode !== 'copilotkit') return
-    // CopilotKit may lazily create a session on first turn; poll sidebar list silently.
-    const timer = window.setInterval(() => {
-      void refreshSessions({ silent: true })
-    }, 2500)
-    return () => window.clearInterval(timer)
-  }, [chatMode, refreshSessions])
+    void refreshMcpServers()
+  }, [refreshMcpServers, refreshSessions, refreshSkills])
 
   useEffect(() => {
     if (!activeId) return
@@ -244,7 +267,6 @@ export function App() {
             setStatus('回复完成，但内容为空')
           }
         } catch {
-          // Fallback to full reload only if payload is malformed.
           void loadSession(activeId)
         }
         setStreaming('')
@@ -279,7 +301,8 @@ export function App() {
           /* ignore */
         }
       })
-      es.addEventListener('permission.resolved', () => {
+      es.addEventListener('permission.resolved', (ev) => {
+        void ev
         setPendingPerm(null)
         setStatus('权限已处理，继续流式输出…')
       })
@@ -311,7 +334,18 @@ export function App() {
     }
   }, [activeId, loadSession])
 
-  async function createSession(targetMode: ChatMode = chatMode) {
+  useEffect(() => {
+    if (!activeId) return
+    const cache = sessionMessagesCacheRef.current
+    cache.delete(activeId)
+    cache.set(activeId, messages)
+    if (cache.size > SESSION_CACHE_MAX) {
+      const oldest = cache.keys().next().value
+      if (oldest) cache.delete(oldest)
+    }
+  }, [activeId, messages])
+
+  async function createSession() {
     try {
       const r = await fetch(apiUrl('/api/v1/sessions'), {
         method: 'POST',
@@ -329,15 +363,10 @@ export function App() {
       }
       await refreshSessions()
       setActiveId(j.session_id)
-      if (targetMode === 'copilotkit') {
-        setThreadId(j.session_id)
-        setCopilotChatKey(j.session_id)
-        setStatus('已创建会话')
-      } else {
-        setMessages([])
-        setVisibleMsgCount(MESSAGE_WINDOW_STEP)
-        setStatus('已创建会话')
-      }
+      setMessages([])
+      setVisibleMsgCount(MESSAGE_WINDOW_STEP)
+      sessionMessagesCacheRef.current.set(j.session_id, [])
+      setStatus('已创建会话')
     } catch {
       setStatus('创建会话失败: 网络错误')
     }
@@ -345,25 +374,24 @@ export function App() {
 
   async function selectSession(id: string) {
     setActiveId(id)
-    if (chatMode === 'copilotkit') {
-      setThreadId(id)
-      setCopilotChatKey(id)
-      setStatus('已切换会话')
-      return
-    }
     const rows = await loadSession(id)
     if (rows) setStatus('已切换会话')
   }
 
   async function removeSession(id: string) {
-    await fetch(apiUrl(`/api/v1/sessions/${id}`), { method: 'DELETE', headers: apiHeaders() })
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${id}`), { method: 'DELETE', headers: apiHeaders() })
+      if (!r.ok && r.status !== 204) {
+        setStatus(`删除会话失败: ${await parseApiError(r)}`)
+        return
+      }
+    } catch {
+      setStatus('删除会话失败: 网络错误')
+      return
+    }
+    sessionMessagesCacheRef.current.delete(id)
     if (activeId === id) {
       setActiveId(null)
-      if (chatMode === 'copilotkit') {
-        const freshThreadId = crypto.randomUUID()
-        setThreadId(freshThreadId)
-        setCopilotChatKey(freshThreadId)
-      }
       setMessages([])
       setVisibleMsgCount(MESSAGE_WINDOW_STEP)
     }
@@ -424,21 +452,6 @@ export function App() {
     }
   }
 
-  async function installLocalSkill() {
-    if (!installRef.trim()) return
-    const r = await fetch(apiUrl('/api/v1/skills/install'), {
-      method: 'POST',
-      headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ skill_ref: installRef.trim(), source: 'local' }),
-    })
-    if (!r.ok) {
-      setStatus('技能安装失败')
-      return
-    }
-    await refreshSkills()
-    setStatus('技能已安装并同步到沙箱')
-  }
-
   async function searchMarketplace() {
     if (!mktQuery.trim() || mktQuery.trim().length < 2) {
       setStatus('搜索关键词至少需要 2 个字符')
@@ -446,9 +459,13 @@ export function App() {
     }
     setMktSearching(true)
     setMktResults([])
+    mktSearchAbortRef.current?.abort()
+    const controller = new AbortController()
+    mktSearchAbortRef.current = controller
     try {
       const r = await fetch(apiUrl(`/api/v1/skills/marketplace/search?q=${encodeURIComponent(mktQuery.trim())}`), {
         headers: apiHeaders(),
+        signal: controller.signal,
       })
       if (!r.ok) {
         setStatus(`搜索失败: ${await parseApiError(r)}`)
@@ -480,12 +497,23 @@ export function App() {
       } else {
         setStatus('市场已返回空列表（无匹配技能）')
       }
-    } catch {
-      setStatus('搜索请求失败')
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setStatus('搜索请求失败')
+      }
     } finally {
-      setMktSearching(false)
+      if (mktSearchAbortRef.current === controller) {
+        setMktSearching(false)
+      }
     }
   }
+
+  useEffect(() => {
+    return () => {
+      loadSessionAbortRef.current?.abort()
+      mktSearchAbortRef.current?.abort()
+    }
+  }, [])
 
   async function installMarketplaceSkill(skill: MarketplaceResult) {
     setMktInstalling(skill.slug)
@@ -512,16 +540,6 @@ export function App() {
     }
   }
 
-  async function syncSkills() {
-    const r = await fetch(apiUrl('/api/v1/skills/sync'), { method: 'POST', headers: apiHeaders() })
-    if (!r.ok) {
-      setStatus('同步失败')
-      return
-    }
-    await refreshSkills()
-    setStatus('技能已同步')
-  }
-
   async function uninstallSkill(id: string) {
     await fetch(apiUrl(`/api/v1/skills/${id}`), { method: 'DELETE', headers: apiHeaders() })
     await refreshSkills()
@@ -539,14 +557,154 @@ export function App() {
     setPendingPerm(null)
   }
 
-  function createCopilotConversation() {
-    void createSession('copilotkit')
+  async function summarizeSession() {
+    if (!activeId || actionBusy) return
+    setActionBusy(true)
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/summarize`), {
+        method: 'POST',
+        headers: apiHeaders(),
+      })
+      if (!r.ok) {
+        setStatus(`摘要失败: ${await parseApiError(r)}`)
+        return
+      }
+      setStatus('会话摘要完成，后续上下文已压缩')
+      await loadSession(activeId)
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function revertLastTurn() {
+    if (!activeId || actionBusy) return
+    setActionBusy(true)
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/messages/revert`), {
+        method: 'POST',
+        headers: apiHeaders(),
+      })
+      if (!r.ok) {
+        setStatus(`回退失败: ${await parseApiError(r)}`)
+        return
+      }
+      await loadSession(activeId)
+      setStatus('已回退最近一轮消息')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function unrevertLastTurn() {
+    if (!activeId || actionBusy) return
+    setActionBusy(true)
+    try {
+      const r = await fetch(apiUrl(`/api/v1/sessions/${activeId}/messages/unrevert`), {
+        method: 'POST',
+        headers: apiHeaders(),
+      })
+      if (!r.ok) {
+        setStatus(`恢复失败: ${await parseApiError(r)}`)
+        return
+      }
+      await loadSession(activeId)
+      setStatus('已恢复最近一次回退')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function addMcpServer() {
+    if (mcpBusy) return
+    setMcpBusy(true)
+    try {
+      let body: Record<string, unknown> = {}
+      if (mcpMode === 'remote') {
+        if (!mcpName.trim() || !mcpUrl.trim()) { setStatus('请填写 MCP 名称和 URL'); return }
+        body = { name: mcpName.trim(), url: mcpUrl.trim() }
+      } else if (mcpMode === 'stdio') {
+        if (!mcpName.trim() || !mcpCommand.trim()) { setStatus('请填写 MCP 名称和命令'); return }
+        let args: string[] = []
+        let env: Record<string, string> = {}
+        try {
+          const parsedArgs = JSON.parse(mcpArgsText) as unknown
+          if (!Array.isArray(parsedArgs) || parsedArgs.some((x) => typeof x !== 'string')) {
+            setStatus('MCP 参数格式错误：args 必须是字符串数组 JSON')
+            return
+          }
+          args = parsedArgs
+        } catch {
+          setStatus('MCP 参数格式错误：args 必须是 JSON 数组')
+          return
+        }
+        try {
+          const parsedEnv = JSON.parse(mcpEnvText) as unknown
+          if (!parsedEnv || typeof parsedEnv !== 'object' || Array.isArray(parsedEnv)) {
+            setStatus('MCP 环境变量格式错误：env 必须是 JSON 对象')
+            return
+          }
+          const entries = Object.entries(parsedEnv as Record<string, unknown>)
+          if (entries.some((entry) => typeof entry[1] !== 'string')) {
+            setStatus('MCP 环境变量格式错误：env 的值必须是字符串')
+            return
+          }
+          env = Object.fromEntries(entries as [string, string][])
+        } catch {
+          setStatus('MCP 环境变量格式错误：env 必须是 JSON 对象')
+          return
+        }
+        body = { name: mcpName.trim(), command: mcpCommand.trim(), args, env }
+      } else {
+        if (!mcpJsonText.trim()) { setStatus('请填写 MCP JSON 配置'); return }
+        try {
+          const parsed = JSON.parse(mcpJsonText) as unknown
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            setStatus('MCP JSON 配置格式错误：需要对象')
+            return
+          }
+          body = parsed as Record<string, unknown>
+        } catch {
+          setStatus('MCP JSON 配置解析失败')
+          return
+        }
+      }
+      const r = await fetch(apiUrl('/api/v1/mcp/servers'), {
+        method: 'POST',
+        headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) {
+        setStatus(`添加 MCP 失败: ${await parseApiError(r)}`)
+        return
+      }
+      setMcpName('')
+      setMcpUrl('')
+      setMcpJsonText('')
+      await refreshMcpServers()
+      setStatus('MCP 服务器已添加')
+    } finally {
+      setMcpBusy(false)
+    }
+  }
+
+  async function removeMcpServer(id: string) {
+    const r = await fetch(apiUrl(`/api/v1/mcp/servers/${id}`), {
+      method: 'DELETE',
+      headers: apiHeaders(),
+    })
+    if (!r.ok && r.status !== 204) {
+      setStatus(`移除 MCP 失败: ${await parseApiError(r)}`)
+      return
+    }
+    await refreshMcpServers()
+    setStatus('MCP 服务器已移除')
   }
 
   const isInstalled = (slug: string) => installed.some((s) => s.source_ref === slug || s.skill_id === slug)
 
   const visibleMessages = messages.slice(-visibleMsgCount)
   const hasOlderMessages = messages.length > visibleMessages.length
+  const activeSessionTitle = sessions.find((s) => s.session_id === activeId)?.title || '未选择会话'
 
   return (
     <div className="at-app">
@@ -571,32 +729,28 @@ export function App() {
       )}
       <aside className="at-sidebar">
         <strong className="at-brand">Agent Terminal</strong>
-        <span className="at-meta">沙箱: {sandbox || '…'}</span>
-        <div className="at-seg">
+        <div className="at-seg at-seg--theme" role="tablist" aria-label="主题切换">
           <button
             type="button"
-            className={`at-seg__btn${chatMode === 'custom' ? ' at-seg__btn--on' : ''}`}
-            onClick={() => setChatMode('custom')}
+            className={`at-seg__btn${theme === 'dark' ? ' at-seg__btn--on' : ''}`}
+            onClick={() => setTheme('dark')}
           >
-            自研面板
+            暗黑
           </button>
           <button
             type="button"
-            className={`at-seg__btn${chatMode === 'copilotkit' ? ' at-seg__btn--on' : ''}`}
-            onClick={() => setChatMode('copilotkit')}
+            className={`at-seg__btn${theme === 'light' ? ' at-seg__btn--on' : ''}`}
+            onClick={() => setTheme('light')}
           >
-            CopilotChat
+            光亮
           </button>
         </div>
         <button
           type="button"
           className="at-btn at-btn--block"
-          onClick={() => (chatMode === 'copilotkit' ? createCopilotConversation() : void createSession())}
+          onClick={() => void createSession()}
         >
           新建会话
-        </button>
-        <button type="button" className="at-btn at-btn--block" onClick={() => void refreshSessions()}>
-          刷新列表
         </button>
         <strong className="at-section-label">会话历史</strong>
         <ul className="at-session-list">
@@ -615,174 +769,376 @@ export function App() {
           ))}
         </ul>
 
-        <hr className="at-hr" />
-
-        {/* ========== AI Marketplace Search ========== */}
-        <strong className="at-section-label">AI Marketplace</strong>
-        <div className="at-row">
-          <input
-            className="at-field"
-            placeholder="搜索技能…"
-            value={mktQuery}
-            onChange={(e) => setMktQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void searchMarketplace()}
-          />
+        <div className="at-sidebar-bottom">
+          <hr className="at-hr" />
+          <div className="at-sidebar-stats">
+            <span className="at-sidebar-stat">
+              <span className="at-sidebar-stat__icon">⚙</span>
+              技能 {installed.length} · MCP {mcpServers.length}
+            </span>
+          </div>
           <button
             type="button"
-            className="at-btn"
-            onClick={() => void searchMarketplace()}
-            disabled={mktSearching || mktQuery.trim().length < 2}
+            className="at-btn at-btn--block at-btn--settings"
+            onClick={() => setSettingsOpen(true)}
           >
-            {mktSearching ? '…' : '搜索'}
+            设置
           </button>
         </div>
+      </aside>
 
-        {mktResults.length > 0 && (
-          <div className="at-mkt-scroll">
-            {mktResults.map((s) => (
-              <div key={`${s.owner}/${s.slug}`} className="at-mkt-tile">
-                <div className="at-mkt-tile__head">
-                  <strong className="at-mkt-tile__name">{s.name}</strong>
-                  {isInstalled(s.slug) ? (
-                    <span className="at-badge">已安装</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="at-btn at-btn--sm"
-                      disabled={mktInstalling === s.slug}
-                      onClick={() => void installMarketplaceSkill(s)}
-                    >
-                      {mktInstalling === s.slug ? '安装中…' : '安装'}
-                    </button>
-                  )}
-                </div>
-                <div className="at-mkt-tile__desc">
-                  {s.description.length > 80 ? s.description.slice(0, 80) + '…' : s.description}
-                </div>
-                <div className="at-mkt-tile__foot">
-                  {s.source_repo && <span>{s.source_repo}</span>}
-                  {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
-                </div>
+      {/* ========== Settings Modal ========== */}
+      {settingsOpen && (
+        <div className="at-settings-overlay" onClick={() => setSettingsOpen(false)}>
+          <div className="at-settings-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="at-settings-header">
+              <h2 className="at-settings-title">设置</h2>
+              <button
+                type="button"
+                className="at-settings-close"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="关闭设置"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="at-settings-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                className={`at-settings-tab${settingsTab === 'skills' ? ' at-settings-tab--active' : ''}`}
+                onClick={() => setSettingsTab('skills')}
+              >
+                技能管理
+                <span className="at-settings-tab__count">{installed.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className={`at-settings-tab${settingsTab === 'mcp' ? ' at-settings-tab--active' : ''}`}
+                onClick={() => setSettingsTab('mcp')}
+              >
+                MCP 服务
+                <span className="at-settings-tab__count">{mcpServers.length}</span>
+              </button>
+            </div>
+
+            <div className="at-settings-body">
+              {/* ---- Skills Tab ---- */}
+              {settingsTab === 'skills' && (
+                <>
+                  <section className="at-settings-section">
+                    <h3 className="at-settings-section__title">AI Marketplace</h3>
+                    <div className="at-row">
+                      <input
+                        className="at-field"
+                        placeholder="搜索技能…"
+                        value={mktQuery}
+                        onChange={(e) => setMktQuery(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void searchMarketplace()}
+                      />
+                      <button
+                        type="button"
+                        className="at-btn"
+                        onClick={() => void searchMarketplace()}
+                        disabled={mktSearching || mktQuery.trim().length < 2}
+                      >
+                        {mktSearching ? '…' : '搜索'}
+                      </button>
+                    </div>
+                    {mktResults.length > 0 && (
+                      <div className="at-settings-mkt-grid">
+                        {mktResults.map((s) => (
+                          <div key={`${s.owner}/${s.slug}`} className="at-mkt-tile">
+                            <div className="at-mkt-tile__head">
+                              <strong className="at-mkt-tile__name">{s.name}</strong>
+                              {isInstalled(s.slug) ? (
+                                <span className="at-badge">已安装</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="at-btn at-btn--sm"
+                                  disabled={mktInstalling === s.slug}
+                                  onClick={() => void installMarketplaceSkill(s)}
+                                >
+                                  {mktInstalling === s.slug ? '安装中…' : '安装'}
+                                </button>
+                              )}
+                            </div>
+                            <div className="at-mkt-tile__desc">
+                              {s.description.length > 120 ? s.description.slice(0, 120) + '…' : s.description}
+                            </div>
+                            <div className="at-mkt-tile__foot">
+                              {s.source_repo && <span>{s.source_repo}</span>}
+                              {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="at-settings-section">
+                    <div className="at-settings-section__head">
+                      <h3 className="at-settings-section__title">已安装技能</h3>
+                      <button type="button" className="at-btn at-btn--sm" onClick={() => void refreshSkills()}>
+                        刷新
+                      </button>
+                    </div>
+                    {installed.length === 0 ? (
+                      <p className="at-settings-empty">暂无已安装技能，可通过上方市场搜索安装。</p>
+                    ) : (
+                      <div className="at-settings-skill-list">
+                        {installed.map((s) => (
+                          <div key={s.skill_id} className="at-settings-skill-card">
+                            <div className="at-settings-skill-card__info">
+                              <strong>{s.name}</strong>
+                              <span className="at-version">v{s.version}</span>
+                              <div className="at-settings-skill-card__meta">
+                                来源: {s.source_ref} · 安装于 {new Date(s.installed_at).toLocaleDateString()}
+                              </div>
+                            </div>
+                            <button type="button" className="at-btn at-btn--sm" onClick={() => void uninstallSkill(s.skill_id)}>
+                              卸载
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+
+              {/* ---- MCP Tab ---- */}
+              {settingsTab === 'mcp' && (
+                <>
+                  <section className="at-settings-section">
+                    <h3 className="at-settings-section__title">添加 MCP 服务器</h3>
+                    <div className="at-seg" role="tablist" aria-label="MCP 添加方式">
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'remote' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('remote')}
+                      >
+                        URL
+                      </button>
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'stdio' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('stdio')}
+                      >
+                        命令
+                      </button>
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'json' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('json')}
+                      >
+                        JSON
+                      </button>
+                    </div>
+                    <div className="at-col">
+                      {mcpMode !== 'json' && (
+                        <input
+                          className="at-field"
+                          placeholder="server 名称（如 amap-maps）"
+                          value={mcpName}
+                          onChange={(e) => setMcpName(e.target.value)}
+                        />
+                      )}
+                      {mcpMode === 'remote' && (
+                        <input
+                          className="at-field"
+                          placeholder="server URL（http(s)://...）"
+                          value={mcpUrl}
+                          onChange={(e) => setMcpUrl(e.target.value)}
+                        />
+                      )}
+                      {mcpMode === 'stdio' && (
+                        <>
+                          <input
+                            className="at-field"
+                            placeholder="command（如 npx）"
+                            value={mcpCommand}
+                            onChange={(e) => setMcpCommand(e.target.value)}
+                          />
+                          <textarea
+                            className="at-field at-field--textarea"
+                            placeholder='args（JSON 数组，如 ["-y","@amap/amap-maps-mcp-server"]）'
+                            value={mcpArgsText}
+                            onChange={(e) => setMcpArgsText(e.target.value)}
+                          />
+                          <textarea
+                            className="at-field at-field--textarea"
+                            placeholder='env（JSON 对象，如 {"AMAP_MAPS_API_KEY":"xxx"}）'
+                            value={mcpEnvText}
+                            onChange={(e) => setMcpEnvText(e.target.value)}
+                          />
+                        </>
+                      )}
+                      {mcpMode === 'json' && (
+                        <textarea
+                          className="at-field at-field--textarea"
+                          placeholder={'可直接粘贴 mcpServers JSON（支持单 server）'}
+                          value={mcpJsonText}
+                          onChange={(e) => setMcpJsonText(e.target.value)}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="at-btn at-btn--block"
+                        disabled={
+                          mcpBusy ||
+                          (mcpMode === 'remote' && (!mcpName.trim() || !mcpUrl.trim())) ||
+                          (mcpMode === 'stdio' && (!mcpName.trim() || !mcpCommand.trim())) ||
+                          (mcpMode === 'json' && !mcpJsonText.trim())
+                        }
+                        onClick={() => void addMcpServer()}
+                      >
+                        {mcpBusy ? '提交中…' : '添加 MCP'}
+                      </button>
+                    </div>
+                  </section>
+
+                  <section className="at-settings-section">
+                    <div className="at-settings-section__head">
+                      <h3 className="at-settings-section__title">已连接服务</h3>
+                      <button type="button" className="at-btn at-btn--sm" onClick={() => void refreshMcpServers()}>
+                        刷新
+                      </button>
+                    </div>
+                    {mcpServers.length === 0 ? (
+                      <p className="at-settings-empty">暂无已连接的 MCP 服务器。</p>
+                    ) : (
+                      <div className="at-settings-mcp-list">
+                        {mcpServers.map((m) => (
+                          <div key={m.id} className="at-settings-mcp-card">
+                            <div className="at-settings-mcp-card__head">
+                              <span className="at-settings-mcp-card__name">
+                                {m.name}
+                                <span className={`at-status-dot at-status-dot--${m.opencode_status === 'connected' ? 'ok' : 'warn'}`} />
+                              </span>
+                              <button type="button" className="at-btn at-btn--sm" onClick={() => void removeMcpServer(m.id)}>
+                                断开
+                              </button>
+                            </div>
+                            <div className="at-settings-mcp-card__detail">
+                              <span className="at-settings-mcp-card__transport">
+                                {m.transport === 'stdio' ? '命令' : '远程'}
+                              </span>
+                              <span className="at-settings-mcp-card__addr">
+                                {m.transport === 'stdio'
+                                  ? `${m.command || 'command'} ${(m.args || []).join(' ')}`.trim()
+                                  : m.url || '—'}
+                              </span>
+                            </div>
+                            {m.transport === 'stdio' && m.env && Object.keys(m.env).length > 0 && (
+                              <div className="at-settings-mcp-card__env">
+                                环境变量: {Object.keys(m.env).join(', ')}
+                              </div>
+                            )}
+                            <div className="at-settings-mcp-card__time">
+                              添加于 {new Date(m.created_at).toLocaleDateString()}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      <main className="at-main">
+        <header className="at-main-head">
+          <div>
+            <p className="at-main-kicker">智能工作台</p>
+            <h1 className="at-main-title">{activeSessionTitle}</h1>
+          </div>
+          <div className="at-status-chip">{status || '系统就绪，开始你的下一步任务。'}</div>
+        </header>
+        {/* 会话摘要/回退/恢复按钮暂时隐藏
+        {activeId && (
+          <div className="at-top-actions">
+            <button type="button" className="at-btn at-btn--sm" disabled={actionBusy} onClick={() => void summarizeSession()}>
+              会话摘要
+            </button>
+            <button type="button" className="at-btn at-btn--sm" disabled={actionBusy} onClick={() => void revertLastTurn()}>
+              回退上一轮
+            </button>
+            <button type="button" className="at-btn at-btn--sm" disabled={actionBusy} onClick={() => void unrevertLastTurn()}>
+              恢复回退
+            </button>
+          </div>
+        )}
+        */}
+        <div className="at-thread">
+          <div className="at-thread-inner">
+            {!activeId && (
+              <div className="at-thread__empty">
+                <p>请选择或创建会话。先创建一个会话，再开始提问、安装技能或配置 MCP。</p>
+                <button type="button" className="at-btn" onClick={() => void createSession()}>
+                  创建首个会话
+                </button>
+              </div>
+            )}
+            {hasOlderMessages && (
+              <button
+                type="button"
+                className="at-btn at-btn--sm"
+                onClick={() => setVisibleMsgCount((v) => v + MESSAGE_WINDOW_STEP)}
+              >
+                加载更早消息（剩余 {messages.length - visibleMessages.length}）
+              </button>
+            )}
+            {visibleMessages.map((m) => (
+              <div key={m.message_id} className={`at-msg at-msg--${m.role === 'user' ? 'user' : 'assistant'}`}>
+                <div className="at-msg__role">{m.role === 'user' ? '你' : '助手'}</div>
+                <div className="at-msg__body">{m.content}</div>
               </div>
             ))}
+            {streaming && (
+              <div className="at-stream">
+                <div className="at-msg__role">助手（生成中）</div>
+                <div className="at-msg__body">{streaming}</div>
+              </div>
+            )}
           </div>
-        )}
-
-        <hr className="at-hr" />
-
-        {/* ========== Local Catalog ========== */}
-        {catalog.length > 0 && (
-          <>
-            <strong className="at-section-label">本地目录</strong>
-            <div className="at-row">
-              <select className="at-select" value={installRef} onChange={(e) => setInstallRef(e.target.value)}>
-                {catalog.map((c) => (
-                  <option key={c.skill_ref} value={c.skill_ref}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <button type="button" className="at-btn" onClick={() => void installLocalSkill()}>
-                安装
-              </button>
-            </div>
-          </>
-        )}
-
-        <hr className="at-hr" />
-
-        {/* ========== Installed Skills ========== */}
-        <div className="at-installed-head">
-          <strong className="at-section-label">已安装 ({installed.length})</strong>
-          <button type="button" className="at-btn at-btn--sm" onClick={() => void syncSkills()}>
-            同步
-          </button>
         </div>
-        <ul className="at-installed-list">
-          {installed.map((s) => (
-            <li key={s.skill_id}>
-              <span className="at-installed-name">
-                {s.name} <span className="at-version">v{s.version}</span>
-              </span>
-              <button type="button" className="at-btn at-btn--sm" onClick={() => void uninstallSkill(s.skill_id)}>
-                卸载
-              </button>
-            </li>
-          ))}
-        </ul>
-        {agentsPreview && (
-          <details className="at-details">
-            <summary>AGENTS.md 预览</summary>
-            <pre>{agentsPreview}</pre>
-          </details>
-        )}
-      </aside>
-      <main className="at-main">
-        <header className="at-status">{status}</header>
-
-        {chatMode === 'copilotkit' ? (
-          <div className="at-chat-frame">
-            <CopilotChat
-              key={copilotChatKey}
-              labels={{
-                title: 'Agent Terminal',
-                initial: '你好！我是 Agent Terminal 助手。有什么可以帮你的吗？',
-              }}
-              className="copilotkit-chat-panel"
+        <div className="at-composer">
+          <div className="at-composer__editor">
+            <textarea
+              className="at-composer__input"
+              placeholder={activeId ? '输入消息，描述你的目标、问题或需要执行的任务…' : '先选择会话'}
+              value={draft}
+              rows={2}
+              disabled={!activeId || !!streaming}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), void send())}
             />
+            <div className="at-composer__hint">
+              <span>Enter 发送 / Shift+Enter 换行</span>
+              <span>{draft.length} 字</span>
+            </div>
           </div>
-        ) : (
-          <>
-            <div className="at-thread">
-              {!activeId && <p className="at-thread__empty">请选择或创建会话。当前链路为 OpenCode + 内网受控技能源。</p>}
-              {hasOlderMessages && (
-                <button
-                  type="button"
-                  className="at-btn at-btn--sm"
-                  onClick={() => setVisibleMsgCount((v) => v + MESSAGE_WINDOW_STEP)}
-                >
-                  加载更早消息（剩余 {messages.length - visibleMessages.length}）
-                </button>
-              )}
-              {visibleMessages.map((m) => (
-                <div key={m.message_id} className="at-msg">
-                  <div className="at-msg__role">{m.role}</div>
-                  <div className="at-msg__body">{m.content}</div>
-                </div>
-              ))}
-              {streaming && (
-                <div className="at-stream">
-                  <div className="at-msg__role">assistant (streaming)</div>
-                  <div className="at-msg__body">{streaming}</div>
-                </div>
-              )}
-            </div>
-            <div className="at-composer">
-              <input
-                className="at-composer__input"
-                placeholder={activeId ? '输入消息…' : '先选择会话'}
-                value={draft}
-                disabled={!activeId || !!streaming}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), void send())}
-              />
-              {streaming ? (
-                <button
-                  type="button"
-                  className="at-btn at-btn--danger"
-                  disabled={aborting}
-                  onClick={() => void abortGeneration()}
-                >
-                  {aborting ? '停止中…' : '停止'}
-                </button>
-              ) : (
-                <button type="button" className="at-btn" disabled={!activeId} onClick={() => void send()}>
-                  发送
-                </button>
-              )}
-            </div>
-          </>
-        )}
+          {streaming ? (
+            <button
+              type="button"
+              className="at-btn at-btn--danger"
+              disabled={aborting}
+              onClick={() => void abortGeneration()}
+            >
+              {aborting ? '停止中…' : '停止'}
+            </button>
+          ) : (
+            <button type="button" className="at-btn" disabled={!activeId} onClick={() => void send()}>
+              发送
+            </button>
+          )}
+        </div>
       </main>
     </div>
   )

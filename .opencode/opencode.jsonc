@@ -17,5 +17,14 @@
         }
       }
     }
+  },
+  "mcp": {
+    "amap-maps": {
+      "type": "local",
+      "command": ["npx", "-y", "@amap/amap-maps-mcp-server"],
+      "environment": {
+        "AMAP_MAPS_API_KEY": "{env:AMAP_MAPS_API_KEY}"
+      }
+    }
   }
 }

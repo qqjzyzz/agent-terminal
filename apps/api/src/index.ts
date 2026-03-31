@@ -32,7 +32,7 @@ import { MarketplaceClient } from './marketplace-client.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 loadEnv({ path: path.join(__dirname, '../.env') })
 const catalogRoot = process.env.SKILLS_GIT_BASE?.trim() || null
-const marketplaceUrl = process.env.SKILLS_MARKETPLACE_URL?.trim() || 'https://agentskillhub.dev'
+const marketplaceUrl = process.env.SKILLS_MARKETPLACE_URL?.trim() || null
 if (!catalogRoot && !marketplaceUrl) {
   throw new Error('SKILLS_GIT_BASE or SKILLS_MARKETPLACE_URL is required')
 }

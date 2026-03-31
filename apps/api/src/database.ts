@@ -56,6 +56,10 @@ const MIGRATIONS: string[] = [
     user_id     TEXT NOT NULL,
     name        TEXT NOT NULL,
     url         TEXT NOT NULL,
+    transport   TEXT NOT NULL DEFAULT 'remote',
+    command     TEXT,
+    args_json   TEXT,
+    env_json    TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
   );
@@ -80,7 +84,30 @@ const MIGRATIONS: string[] = [
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );`,
+
+  /* v6 — MCP stdio config fields (each column added individually) */
+  `SELECT 1`, // placeholder — actual column additions handled in applyMigrationV6
 ]
+
+/**
+ * v6 adds columns one-at-a-time using PRAGMA table_info to skip columns that
+ * already exist (SQLite lacks IF NOT EXISTS for ADD COLUMN).
+ */
+function applyMigrationV6(db: DB): void {
+  const existing = new Set(
+    (db.pragma('table_info(mcp_servers)') as Array<{ name: string }>).map((c) => c.name),
+  )
+  const columns: Array<{ name: string; ddl: string }> = [
+    { name: 'transport', ddl: "ALTER TABLE mcp_servers ADD COLUMN transport TEXT NOT NULL DEFAULT 'remote'" },
+    { name: 'command', ddl: 'ALTER TABLE mcp_servers ADD COLUMN command TEXT' },
+    { name: 'args_json', ddl: 'ALTER TABLE mcp_servers ADD COLUMN args_json TEXT' },
+    { name: 'env_json', ddl: 'ALTER TABLE mcp_servers ADD COLUMN env_json TEXT' },
+  ]
+  for (const col of columns) {
+    if (existing.has(col.name)) continue
+    db.exec(col.ddl)
+  }
+}
 
 export function openDatabase(filepath: string): DB {
   const dir = path.dirname(filepath)
@@ -108,10 +135,12 @@ function applyMigrations(db: DB): void {
   const now = new Date().toISOString()
   const insert = db.prepare('INSERT INTO _migrations (version, applied_at) VALUES (?, ?)')
 
+  const V6_INDEX = 5
   for (let i = 0; i < MIGRATIONS.length; i++) {
     if (applied.has(i)) continue
     db.transaction(() => {
       db.exec(MIGRATIONS[i])
+      if (i === V6_INDEX) applyMigrationV6(db)
       insert.run(i, now)
     })()
   }

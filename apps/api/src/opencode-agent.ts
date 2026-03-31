@@ -6,6 +6,7 @@ import {
   opencodeSendMessage,
   readOpencodeConfig,
   type OpencodeClientConfig,
+  resolveUserOpencodeConfig,
 } from './opencode-client.js'
 import { extractOpencodeText } from './opencode-message-utils.js'
 
@@ -55,6 +56,18 @@ function extractAssistantText(body: unknown): string {
   return extractOpencodeText(body, { includeReasoning: true })
 }
 
+function summarizeResponseShape(body: unknown): string {
+  if (!body || typeof body !== 'object') return typeof body
+  const o = body as Record<string, unknown>
+  const keys = Object.keys(o)
+  const partsLen = Array.isArray(o.parts) ? o.parts.length : null
+  const msgPartsLen =
+    o.message && typeof o.message === 'object' && Array.isArray((o.message as Record<string, unknown>).parts)
+      ? ((o.message as Record<string, unknown>).parts as unknown[]).length
+      : null
+  return JSON.stringify({ keys, partsLen, msgPartsLen }).slice(0, 400)
+}
+
 /**
  * Calls OpenCode message endpoint. Real-time streaming is handled by
  * OpencodeSseBridge subscribing to `GET /event` — no more fake chunking.
@@ -71,8 +84,9 @@ export async function runOpencodeAgentTurn(
   traceId: string,
   sandboxId: string,
   sseBridge: OpencodeSseBridge | null,
+  userCfg?: OpencodeClientConfig | null,
 ): Promise<string> {
-  const cfg = readOpencodeConfig()
+  const cfg = userCfg ?? readOpencodeConfig()
   if (!cfg) throw new Error('opencode config missing')
 
   const base = {
@@ -109,6 +123,7 @@ export async function runOpencodeAgentTurn(
 
     reply = extractAssistantText(body)
     if (!reply.trim()) {
+      console.warn('[opencode] empty textual reply, body shape:', summarizeResponseShape(body))
       reply = '[OpenCode] 本轮无文本回复（可能仅含工具调用或非文本部件）。'
     }
   } catch (e) {
