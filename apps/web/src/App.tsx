@@ -34,6 +34,7 @@ type McpServer = {
   env?: Record<string, string>
 }
 type McpMode = 'remote' | 'stdio' | 'json'
+type SettingsTab = 'skills' | 'mcp'
 
 const MESSAGE_WINDOW_STEP = 120
 const SESSION_CACHE_MAX = 20
@@ -82,6 +83,10 @@ export function App() {
   const loadSessionAbortRef = useRef<AbortController | null>(null)
   const mktSearchAbortRef = useRef<AbortController | null>(null)
   const sessionMessagesCacheRef = useRef<Map<string, MessageRow[]>>(new Map())
+
+  // Settings modal state
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('skills')
 
   // Marketplace state
   const [mktQuery, setMktQuery] = useState('')
@@ -764,186 +769,289 @@ export function App() {
           ))}
         </ul>
 
-        <hr className="at-hr" />
-
-        {/* ========== AI Marketplace Search ========== */}
-        <strong className="at-section-label">AI Marketplace</strong>
-        <div className="at-row">
-          <input
-            className="at-field"
-            placeholder="搜索技能…"
-            value={mktQuery}
-            onChange={(e) => setMktQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void searchMarketplace()}
-          />
-          <button
-            type="button"
-            className="at-btn"
-            onClick={() => void searchMarketplace()}
-            disabled={mktSearching || mktQuery.trim().length < 2}
-          >
-            {mktSearching ? '…' : '搜索'}
-          </button>
-        </div>
-
-        {mktResults.length > 0 && (
-          <div className="at-mkt-scroll">
-            {mktResults.map((s) => (
-              <div key={`${s.owner}/${s.slug}`} className="at-mkt-tile">
-                <div className="at-mkt-tile__head">
-                  <strong className="at-mkt-tile__name">{s.name}</strong>
-                  {isInstalled(s.slug) ? (
-                    <span className="at-badge">已安装</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="at-btn at-btn--sm"
-                      disabled={mktInstalling === s.slug}
-                      onClick={() => void installMarketplaceSkill(s)}
-                    >
-                      {mktInstalling === s.slug ? '安装中…' : '安装'}
-                    </button>
-                  )}
-                </div>
-                <div className="at-mkt-tile__desc">
-                  {s.description.length > 80 ? s.description.slice(0, 80) + '…' : s.description}
-                </div>
-                <div className="at-mkt-tile__foot">
-                  {s.source_repo && <span>{s.source_repo}</span>}
-                  {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
-                </div>
-              </div>
-            ))}
+        <div className="at-sidebar-bottom">
+          <hr className="at-hr" />
+          <div className="at-sidebar-stats">
+            <span className="at-sidebar-stat">
+              <span className="at-sidebar-stat__icon">⚙</span>
+              技能 {installed.length} · MCP {mcpServers.length}
+            </span>
           </div>
-        )}
-
-        <hr className="at-hr" />
-
-        {/* ========== Installed Skills ========== */}
-        <div className="at-installed-head">
-          <strong className="at-section-label">已安装 ({installed.length})</strong>
-        </div>
-        <ul className="at-installed-list">
-          {installed.map((s) => (
-            <li key={s.skill_id}>
-              <span className="at-installed-name">
-                {s.name} <span className="at-version">v{s.version}</span>
-              </span>
-              <button type="button" className="at-btn at-btn--sm" onClick={() => void uninstallSkill(s.skill_id)}>
-                卸载
-              </button>
-            </li>
-          ))}
-        </ul>
-
-        <hr className="at-hr" />
-        <div className="at-installed-head">
-          <strong className="at-section-label">MCP Servers ({mcpServers.length})</strong>
-          <button type="button" className="at-btn at-btn--sm" onClick={() => void refreshMcpServers()}>
-            刷新
-          </button>
-        </div>
-        <div className="at-seg" role="tablist" aria-label="MCP 添加方式">
           <button
             type="button"
-            className={`at-seg__btn${mcpMode === 'remote' ? ' at-seg__btn--on' : ''}`}
-            onClick={() => setMcpMode('remote')}
+            className="at-btn at-btn--block at-btn--settings"
+            onClick={() => setSettingsOpen(true)}
           >
-            URL
-          </button>
-          <button
-            type="button"
-            className={`at-seg__btn${mcpMode === 'stdio' ? ' at-seg__btn--on' : ''}`}
-            onClick={() => setMcpMode('stdio')}
-          >
-            命令
-          </button>
-          <button
-            type="button"
-            className={`at-seg__btn${mcpMode === 'json' ? ' at-seg__btn--on' : ''}`}
-            onClick={() => setMcpMode('json')}
-          >
-            JSON
+            设置
           </button>
         </div>
-        <div className="at-col">
-          <input
-            className="at-field"
-            placeholder="server 名称（如 amap-maps）"
-            value={mcpName}
-            onChange={(e) => setMcpName(e.target.value)}
-          />
-          {mcpMode === 'remote' && (
-            <input
-              className="at-field"
-              placeholder="server URL（http(s)://...）"
-              value={mcpUrl}
-              onChange={(e) => setMcpUrl(e.target.value)}
-            />
-          )}
-          {mcpMode === 'stdio' && (
-            <>
-              <input
-                className="at-field"
-                placeholder="command（如 npx）"
-                value={mcpCommand}
-                onChange={(e) => setMcpCommand(e.target.value)}
-              />
-              <textarea
-                className="at-field at-field--textarea"
-                placeholder='args（JSON 数组，如 ["-y","@amap/amap-maps-mcp-server"]）'
-                value={mcpArgsText}
-                onChange={(e) => setMcpArgsText(e.target.value)}
-              />
-              <textarea
-                className="at-field at-field--textarea"
-                placeholder='env（JSON 对象，如 {"AMAP_MAPS_API_KEY":"xxx"}）'
-                value={mcpEnvText}
-                onChange={(e) => setMcpEnvText(e.target.value)}
-              />
-            </>
-          )}
-          {mcpMode === 'json' && (
-            <textarea
-              className="at-field at-field--textarea"
-              placeholder={'可直接粘贴 mcpServers JSON（支持单 server）'}
-              value={mcpJsonText}
-              onChange={(e) => setMcpJsonText(e.target.value)}
-            />
-          )}
-          <button
-            type="button"
-            className="at-btn at-btn--block"
-            disabled={
-              mcpBusy ||
-              (mcpMode === 'remote' && (!mcpName.trim() || !mcpUrl.trim())) ||
-              (mcpMode === 'stdio' && (!mcpName.trim() || !mcpCommand.trim())) ||
-              (mcpMode === 'json' && !mcpJsonText.trim())
-            }
-            onClick={() => void addMcpServer()}
-          >
-            {mcpBusy ? '提交中…' : '添加 MCP'}
-          </button>
-        </div>
-        <ul className="at-installed-list">
-          {mcpServers.map((m) => (
-            <li key={m.id}>
-              <span className="at-installed-name">
-                {m.name}
-                <span className={`at-status-dot at-status-dot--${m.opencode_status === 'connected' ? 'ok' : 'warn'}`} />
-              </span>
-              <small className="at-mcp-meta">
-                {m.transport === 'stdio'
-                  ? `${m.command || 'command'} ${(m.args || []).join(' ')}`.trim()
-                  : m.url || 'remote'}
-              </small>
-              <button type="button" className="at-btn at-btn--sm" onClick={() => void removeMcpServer(m.id)}>
-                断开
-              </button>
-            </li>
-          ))}
-        </ul>
       </aside>
+
+      {/* ========== Settings Modal ========== */}
+      {settingsOpen && (
+        <div className="at-settings-overlay" onClick={() => setSettingsOpen(false)}>
+          <div className="at-settings-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="at-settings-header">
+              <h2 className="at-settings-title">设置</h2>
+              <button
+                type="button"
+                className="at-settings-close"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="关闭设置"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="at-settings-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                className={`at-settings-tab${settingsTab === 'skills' ? ' at-settings-tab--active' : ''}`}
+                onClick={() => setSettingsTab('skills')}
+              >
+                技能管理
+                <span className="at-settings-tab__count">{installed.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className={`at-settings-tab${settingsTab === 'mcp' ? ' at-settings-tab--active' : ''}`}
+                onClick={() => setSettingsTab('mcp')}
+              >
+                MCP 服务
+                <span className="at-settings-tab__count">{mcpServers.length}</span>
+              </button>
+            </div>
+
+            <div className="at-settings-body">
+              {/* ---- Skills Tab ---- */}
+              {settingsTab === 'skills' && (
+                <>
+                  <section className="at-settings-section">
+                    <h3 className="at-settings-section__title">AI Marketplace</h3>
+                    <div className="at-row">
+                      <input
+                        className="at-field"
+                        placeholder="搜索技能…"
+                        value={mktQuery}
+                        onChange={(e) => setMktQuery(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void searchMarketplace()}
+                      />
+                      <button
+                        type="button"
+                        className="at-btn"
+                        onClick={() => void searchMarketplace()}
+                        disabled={mktSearching || mktQuery.trim().length < 2}
+                      >
+                        {mktSearching ? '…' : '搜索'}
+                      </button>
+                    </div>
+                    {mktResults.length > 0 && (
+                      <div className="at-settings-mkt-grid">
+                        {mktResults.map((s) => (
+                          <div key={`${s.owner}/${s.slug}`} className="at-mkt-tile">
+                            <div className="at-mkt-tile__head">
+                              <strong className="at-mkt-tile__name">{s.name}</strong>
+                              {isInstalled(s.slug) ? (
+                                <span className="at-badge">已安装</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="at-btn at-btn--sm"
+                                  disabled={mktInstalling === s.slug}
+                                  onClick={() => void installMarketplaceSkill(s)}
+                                >
+                                  {mktInstalling === s.slug ? '安装中…' : '安装'}
+                                </button>
+                              )}
+                            </div>
+                            <div className="at-mkt-tile__desc">
+                              {s.description.length > 120 ? s.description.slice(0, 120) + '…' : s.description}
+                            </div>
+                            <div className="at-mkt-tile__foot">
+                              {s.source_repo && <span>{s.source_repo}</span>}
+                              {s.total_installs > 0 && <span> · {s.total_installs.toLocaleString()} 安装</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="at-settings-section">
+                    <div className="at-settings-section__head">
+                      <h3 className="at-settings-section__title">已安装技能</h3>
+                      <button type="button" className="at-btn at-btn--sm" onClick={() => void refreshSkills()}>
+                        刷新
+                      </button>
+                    </div>
+                    {installed.length === 0 ? (
+                      <p className="at-settings-empty">暂无已安装技能，可通过上方市场搜索安装。</p>
+                    ) : (
+                      <div className="at-settings-skill-list">
+                        {installed.map((s) => (
+                          <div key={s.skill_id} className="at-settings-skill-card">
+                            <div className="at-settings-skill-card__info">
+                              <strong>{s.name}</strong>
+                              <span className="at-version">v{s.version}</span>
+                              <div className="at-settings-skill-card__meta">
+                                来源: {s.source_ref} · 安装于 {new Date(s.installed_at).toLocaleDateString()}
+                              </div>
+                            </div>
+                            <button type="button" className="at-btn at-btn--sm" onClick={() => void uninstallSkill(s.skill_id)}>
+                              卸载
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+
+              {/* ---- MCP Tab ---- */}
+              {settingsTab === 'mcp' && (
+                <>
+                  <section className="at-settings-section">
+                    <h3 className="at-settings-section__title">添加 MCP 服务器</h3>
+                    <div className="at-seg" role="tablist" aria-label="MCP 添加方式">
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'remote' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('remote')}
+                      >
+                        URL
+                      </button>
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'stdio' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('stdio')}
+                      >
+                        命令
+                      </button>
+                      <button
+                        type="button"
+                        className={`at-seg__btn${mcpMode === 'json' ? ' at-seg__btn--on' : ''}`}
+                        onClick={() => setMcpMode('json')}
+                      >
+                        JSON
+                      </button>
+                    </div>
+                    <div className="at-col">
+                      {mcpMode !== 'json' && (
+                        <input
+                          className="at-field"
+                          placeholder="server 名称（如 amap-maps）"
+                          value={mcpName}
+                          onChange={(e) => setMcpName(e.target.value)}
+                        />
+                      )}
+                      {mcpMode === 'remote' && (
+                        <input
+                          className="at-field"
+                          placeholder="server URL（http(s)://...）"
+                          value={mcpUrl}
+                          onChange={(e) => setMcpUrl(e.target.value)}
+                        />
+                      )}
+                      {mcpMode === 'stdio' && (
+                        <>
+                          <input
+                            className="at-field"
+                            placeholder="command（如 npx）"
+                            value={mcpCommand}
+                            onChange={(e) => setMcpCommand(e.target.value)}
+                          />
+                          <textarea
+                            className="at-field at-field--textarea"
+                            placeholder='args（JSON 数组，如 ["-y","@amap/amap-maps-mcp-server"]）'
+                            value={mcpArgsText}
+                            onChange={(e) => setMcpArgsText(e.target.value)}
+                          />
+                          <textarea
+                            className="at-field at-field--textarea"
+                            placeholder='env（JSON 对象，如 {"AMAP_MAPS_API_KEY":"xxx"}）'
+                            value={mcpEnvText}
+                            onChange={(e) => setMcpEnvText(e.target.value)}
+                          />
+                        </>
+                      )}
+                      {mcpMode === 'json' && (
+                        <textarea
+                          className="at-field at-field--textarea"
+                          placeholder={'可直接粘贴 mcpServers JSON（支持单 server）'}
+                          value={mcpJsonText}
+                          onChange={(e) => setMcpJsonText(e.target.value)}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="at-btn at-btn--block"
+                        disabled={
+                          mcpBusy ||
+                          (mcpMode === 'remote' && (!mcpName.trim() || !mcpUrl.trim())) ||
+                          (mcpMode === 'stdio' && (!mcpName.trim() || !mcpCommand.trim())) ||
+                          (mcpMode === 'json' && !mcpJsonText.trim())
+                        }
+                        onClick={() => void addMcpServer()}
+                      >
+                        {mcpBusy ? '提交中…' : '添加 MCP'}
+                      </button>
+                    </div>
+                  </section>
+
+                  <section className="at-settings-section">
+                    <div className="at-settings-section__head">
+                      <h3 className="at-settings-section__title">已连接服务</h3>
+                      <button type="button" className="at-btn at-btn--sm" onClick={() => void refreshMcpServers()}>
+                        刷新
+                      </button>
+                    </div>
+                    {mcpServers.length === 0 ? (
+                      <p className="at-settings-empty">暂无已连接的 MCP 服务器。</p>
+                    ) : (
+                      <div className="at-settings-mcp-list">
+                        {mcpServers.map((m) => (
+                          <div key={m.id} className="at-settings-mcp-card">
+                            <div className="at-settings-mcp-card__head">
+                              <span className="at-settings-mcp-card__name">
+                                {m.name}
+                                <span className={`at-status-dot at-status-dot--${m.opencode_status === 'connected' ? 'ok' : 'warn'}`} />
+                              </span>
+                              <button type="button" className="at-btn at-btn--sm" onClick={() => void removeMcpServer(m.id)}>
+                                断开
+                              </button>
+                            </div>
+                            <div className="at-settings-mcp-card__detail">
+                              <span className="at-settings-mcp-card__transport">
+                                {m.transport === 'stdio' ? '命令' : '远程'}
+                              </span>
+                              <span className="at-settings-mcp-card__addr">
+                                {m.transport === 'stdio'
+                                  ? `${m.command || 'command'} ${(m.args || []).join(' ')}`.trim()
+                                  : m.url || '—'}
+                              </span>
+                            </div>
+                            {m.transport === 'stdio' && m.env && Object.keys(m.env).length > 0 && (
+                              <div className="at-settings-mcp-card__env">
+                                环境变量: {Object.keys(m.env).join(', ')}
+                              </div>
+                            )}
+                            <div className="at-settings-mcp-card__time">
+                              添加于 {new Date(m.created_at).toLocaleDateString()}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
       <main className="at-main">
         <header className="at-main-head">
           <div>
