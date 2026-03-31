@@ -8,11 +8,17 @@ import { runOpencodeAgentTurn, opencodeBackendEnabled } from './opencode-agent.j
 import type { OpencodeSseBridge } from './opencode-sse-bridge.js'
 import {
   readOpencodeConfig,
+  resolveUserOpencodeConfig,
   opencodeDeleteSession,
   opencodeCreateSession,
   opencodeGlobalHealth,
   opencodePermissionReply,
   opencodeAbortSession,
+  opencodeListPendingPermissions,
+  opencodeSummarize,
+  opencodeRevertMessage,
+  opencodeUnrevertMessage,
+  type OpencodeClientConfig,
 } from './opencode-client.js'
 import { opencodeListSessionMessages } from './opencode-messages.js'
 import { opencodeMcpAddRemote, opencodeMcpDisconnect, opencodeMcpListServers } from './opencode-mcp-bridge.js'
@@ -94,6 +100,14 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   const inFlightTurns = new Map<string, TurnSlot>()
   const adminUsers = parseAdminUsers()
 
+  /** Resolve a per-user OpenCode config (sandbox binding → directory). */
+  function userOpencodeConfig(userId: string): OpencodeClientConfig | null {
+    const global = readOpencodeConfig()
+    if (!global) return null
+    const binding = sandboxMgr?.getBinding(userId) ?? null
+    return resolveUserOpencodeConfig(global, binding)
+  }
+
   const corsOrigins = opts?.corsOrigins ?? parseCorsOrigins()
   app.use(
     '/*',
@@ -168,7 +182,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     } catch {
       /* empty body */
     }
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     try {
       const created = await opencodeCreateSession(cfg, title?.trim())
@@ -214,11 +228,13 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
     let messages: { message_id: string; role: string; content: string; created_at: string }[]
     if (store.isOpencodeMessages(session)) {
-      const cfg = readOpencodeConfig()
+      const cfg = userOpencodeConfig(userId)
       if (!cfg) return err(c, 503, 'OPENCODE_OFF', 'OpenCode not configured')
       try {
         const ocId = session.opencode_session_id || session.session_id
-        messages = await opencodeListSessionMessages(cfg, ocId)
+        const limit = Number(c.req.query('limit')) || undefined
+        const before = c.req.query('before') || undefined
+        messages = await opencodeListSessionMessages(cfg, ocId, { limit, before })
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
         return err(c, 502, 'OPENCODE_MESSAGES_FAILED', msg)
@@ -268,7 +284,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   app.delete('/api/v1/sessions/:id', (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     const prev = store.getSession(id, userId)
     if (cfg && prev) {
       const ocId = prev.opencode_session_id || prev.session_id
@@ -307,16 +323,17 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
     const isFirstMessage = shouldAutoTitle(session.title)
 
+    const msgCfg = userOpencodeConfig(userId)
     void (async () => {
       try {
-        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge)
+        const reply = await runOpencodeAgentTurn(hub, store, id, userId, agentInput, traceId, session.sandbox_id, sseBridge, msgCfg)
         hub.publish(id, {
           event: 'message.done',
           data: {
             session_id: id,
             sandbox_id: session.sandbox_id,
             trace_id: traceId,
-            model_route: readOpencodeConfig()?.modelRoute ?? 'opencode',
+            model_route: msgCfg?.modelRoute ?? 'opencode',
             role: 'assistant',
             content: reply,
           },
@@ -391,7 +408,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       return err(c, 400, 'INVALID_BODY', 'allow boolean required')
     }
     let ok = resolvePermissionDecision(o.request_id.trim(), o.allow)
-    const ocCfg = readOpencodeConfig()
+    const ocCfg = userOpencodeConfig(userId)
     if (!ok && ocCfg) {
       try {
         await opencodePermissionReply(ocCfg, o.request_id.trim(), o.allow ? 'once' : 'reject')
@@ -415,7 +432,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     const id = c.req.param('id')
     const session = store.getSession(id, userId)
     if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
     const ocId = session.opencode_session_id || session.session_id
     if (!ocId) return err(c, 409, 'NO_ACTIVE_SESSION', 'no OpenCode session to abort')
@@ -426,6 +443,78 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
       return err(c, 502, 'ABORT_FAILED', msg)
     }
     return c.json({ ok: true, trace_id: c.get('traceId'), session_id: id })
+  })
+
+  // ── S1-3: Session summarize (compress long context) ──
+  app.post('/api/v1/sessions/:id/summarize', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    const cfg = userOpencodeConfig(userId)
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+    const ocId = session.opencode_session_id || session.session_id
+    try {
+      await opencodeSummarize(cfg, ocId)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'SUMMARIZE_FAILED', msg)
+    }
+    return c.json({ ok: true, session_id: id, trace_id: c.get('traceId') })
+  })
+
+  // ── S1-4: Pending permissions list ──
+  app.get('/api/v1/sessions/:id/permissions/pending', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    const cfg = userOpencodeConfig(userId)
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+    try {
+      const pending = await opencodeListPendingPermissions(cfg)
+      const ocId = session.opencode_session_id || session.session_id
+      const filtered = pending.filter((p) => p.sessionID === ocId)
+      return c.json({ pending: filtered, session_id: id, trace_id: c.get('traceId') })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'PERMISSIONS_FAILED', msg)
+    }
+  })
+
+  // ── S1-5: Message revert / unrevert ──
+  app.post('/api/v1/sessions/:id/messages/revert', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    const cfg = userOpencodeConfig(userId)
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+    const ocId = session.opencode_session_id || session.session_id
+    try {
+      const result = await opencodeRevertMessage(cfg, ocId)
+      return c.json({ ok: true, session_id: id, result, trace_id: c.get('traceId') })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'REVERT_FAILED', msg)
+    }
+  })
+
+  app.post('/api/v1/sessions/:id/messages/unrevert', async (c) => {
+    const userId = c.get('userId')
+    const id = c.req.param('id')
+    const session = store.getSession(id, userId)
+    if (!session) return err(c, 404, 'NOT_FOUND', 'session not found')
+    const cfg = userOpencodeConfig(userId)
+    if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
+    const ocId = session.opencode_session_id || session.session_id
+    try {
+      const result = await opencodeUnrevertMessage(cfg, ocId)
+      return c.json({ ok: true, session_id: id, result, trace_id: c.get('traceId') })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return err(c, 502, 'UNREVERT_FAILED', msg)
+    }
   })
 
   app.get('/api/v1/sessions/:id/events', async (c) => {
@@ -484,7 +573,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     const userId = c.get('userId')
     const sandbox_id = await store.sandboxForUser(userId)
     const oc = opencodeBackendEnabled()
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (!oc || !cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured for M1')
     const health = await opencodeGlobalHealth(cfg)
     return c.json({
@@ -635,7 +724,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
 
   app.get('/api/v1/mcp/servers', async (c) => {
     const userId = c.get('userId')
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (cfg) {
       try {
         const fromConfig = await opencodeMcpListServers(cfg)
@@ -682,7 +771,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
     if (typeof o.url !== 'string' || !o.url.trim()) {
       return err(c, 400, 'INVALID_BODY', 'url required')
     }
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (cfg) {
       try {
         await opencodeMcpAddRemote(cfg, o.name.trim(), o.url.trim())
@@ -700,7 +789,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   app.delete('/api/v1/mcp/servers/:id', async (c) => {
     const userId = c.get('userId')
     const id = c.req.param('id')
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (cfg) {
       try {
         await opencodeMcpDisconnect(cfg, id)
@@ -719,7 +808,7 @@ export function createApp(store: SessionStore | SqliteSessionStore, hub: Session
   // ── MCP consistency check (P1 §8) ──
   app.get('/api/v1/mcp/consistency', async (c) => {
     const userId = c.get('userId')
-    const cfg = readOpencodeConfig()
+    const cfg = userOpencodeConfig(userId)
     if (!cfg) return err(c, 503, 'OPENCODE_REQUIRED', 'OpenCode must be configured')
 
     const sqliteMcp = mcp as SqliteMcpRegistry | McpRegistry

@@ -6,6 +6,7 @@ import {
   opencodeSendMessage,
   readOpencodeConfig,
   type OpencodeClientConfig,
+  resolveUserOpencodeConfig,
 } from './opencode-client.js'
 import { extractOpencodeText } from './opencode-message-utils.js'
 
@@ -71,8 +72,9 @@ export async function runOpencodeAgentTurn(
   traceId: string,
   sandboxId: string,
   sseBridge: OpencodeSseBridge | null,
+  userCfg?: OpencodeClientConfig | null,
 ): Promise<string> {
-  const cfg = readOpencodeConfig()
+  const cfg = userCfg ?? readOpencodeConfig()
   if (!cfg) throw new Error('opencode config missing')
 
   const base = {

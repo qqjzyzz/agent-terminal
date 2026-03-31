@@ -26,12 +26,24 @@ function partsToText(parts: unknown): string {
   return chunks.join('')
 }
 
-/** OpenCode GET /session/:id/message → UI rows */
+export type MessagePaginationOpts = {
+  limit?: number
+  before?: string
+}
+
+/** OpenCode GET /session/:id/message → UI rows (supports optional pagination). */
 export async function opencodeListSessionMessages(
   cfg: OpencodeClientConfig,
   sessionId: string,
+  pagination?: MessagePaginationOpts,
 ): Promise<UiMessageRow[]> {
-  const rows = await opencodeJson<unknown[]>(cfg, 'GET', `/session/${encodeURIComponent(sessionId)}/message`)
+  let pathname = `/session/${encodeURIComponent(sessionId)}/message`
+  const params = new URLSearchParams()
+  if (pagination?.limit && pagination.limit > 0) params.set('limit', String(pagination.limit))
+  if (pagination?.before) params.set('before', pagination.before)
+  const qs = params.toString()
+  if (qs) pathname += `?${qs}`
+  const rows = await opencodeJson<unknown[]>(cfg, 'GET', pathname)
   if (!Array.isArray(rows)) return []
   const out: UiMessageRow[] = []
   for (const raw of rows) {
