@@ -1,16 +1,16 @@
 # Agent Terminal
 
-基于 **OpenCode / AG-UI** 链路的智能体终端：Monorepo 内含 Web 控制台、API 与本地代理，前端使用 **React 19 + Vite** 与 **CopilotKit**，API 使用 **Hono**（Node + `tsx`）。
+基于 **OpenCode** 链路的智能体终端：Monorepo 内含 Web 控制台、API 与沙箱代理。前端使用 **React 19 + Vite**（fetch + EventSource/SSE），API 使用 **Hono 4**（Node + `tsx` + better-sqlite3），Proxy 使用 **Hono**（Bun）。
 
 ## 仓库结构
 
 | 路径 | 说明 |
 |------|------|
-| `apps/web` | 前端（Vite + CopilotKit） |
-| `apps/api` | HTTP / SSE / AG-UI 等后端能力 |
-| `apps/proxy` | 开发或部署用的代理服务 |
+| `apps/web` | 前端 SPA（React 19 + Vite 6） |
+| `apps/api` | HTTP / SSE 后端（Hono + Node + SQLite） |
+| `apps/proxy` | 沙箱网关（Bun Proxy, :8080 — CORS / 转发 / 技能上传） |
 | `scripts/` | 根目录开发辅助脚本 |
-| `docs/` | 说明与 OpenAPI 等契约 |
+| `docs/` | 开发文档与 OpenAPI 契约 |
 | `assets/` | 架构图等资源 |
 
 更细的目录约定见 [`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)。
