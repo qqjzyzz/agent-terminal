@@ -73,8 +73,17 @@ function mockOcFetch() {
     if (url.endsWith('/permission') && method === 'GET') {
       return json([])
     }
-    if (url.includes('/session/oc-s1/message') && method === 'POST') {
+    if (url.endsWith('/session/oc-s1/message') && method === 'POST') {
       return json({ parts: [{ type: 'text', text: 'LLM 对话返回正常' }] })
+    }
+    if (url.endsWith('/session/oc-s1/summarize') && method === 'POST') {
+      return new Response(null, { status: 204 })
+    }
+    if (url.endsWith('/session/oc-s1/message/revert') && method === 'POST') {
+      return json({ ok: true, action: 'revert' })
+    }
+    if (url.endsWith('/session/oc-s1/message/unrevert') && method === 'POST') {
+      return json({ ok: true, action: 'unrevert' })
     }
     if (url.endsWith('/global/health') && method === 'GET') {
       return json({ healthy: true, version: '0.0-test' })
@@ -558,7 +567,91 @@ describe('M1 API', () => {
     expect(listBody.servers).toHaveLength(1)
   })
 
-  it('add MCP server requires name and url', async () => {
+  it('add MCP server with stdio config', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const add = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'amap-maps',
+        command: 'npx',
+        args: ['-y', '@amap/amap-maps-mcp-server'],
+        env: { AMAP_MAPS_API_KEY: 'test-key' },
+      }),
+    })
+    expect(add.status).toBe(201)
+    const addBody = (await add.json()) as { server: { name: string; transport?: string; command?: string } }
+    expect(addBody.server.name).toBe('amap-maps')
+    expect(addBody.server.transport).toBe('stdio')
+    expect(addBody.server.command).toBe('npx')
+  })
+
+  it('add MCP stdio maps to OpenCode local config', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/ws')
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.endsWith('/mcp') && method === 'POST') {
+        return new Response('{}', {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ message: `unhandled ${method} ${url}` }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { app } = makeSystem()
+    const add = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'amap-maps',
+        command: 'npx',
+        args: ['-y', '@amap/amap-maps-mcp-server'],
+      }),
+    })
+
+    expect(add.status).toBe(201)
+    expect(fetchMock).toHaveBeenCalled()
+    const ocCall = fetchMock.mock.calls.find((args) => String(args[0]).endsWith('/mcp'))
+    expect(ocCall).toBeTruthy()
+    const init = ocCall?.[1] as RequestInit
+    const body = JSON.parse(String(init.body)) as {
+      config?: { type?: string; command?: string[]; environment?: Record<string, string> }
+    }
+    expect(body.config?.type).toBe('local')
+    expect(body.config?.command).toEqual(['npx', '-y', '@amap/amap-maps-mcp-server'])
+  })
+
+  it('add MCP server using mcpServers wrapper', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    const { app } = makeSystem()
+    const add = await app.request('/api/v1/mcp/servers', {
+      method: 'POST',
+      headers: { ...hdr('u1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mcpServers: {
+          'amap-maps': {
+            command: 'npx',
+            args: ['-y', '@amap/amap-maps-mcp-server'],
+            env: { AMAP_MAPS_API_KEY: 'test-key' },
+          },
+        },
+      }),
+    })
+    expect(add.status).toBe(201)
+    const addBody = (await add.json()) as { server: { name: string } }
+    expect(addBody.server.name).toBe('amap-maps')
+  })
+
+  it('add MCP server requires name and url/command', async () => {
     vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
     const { app } = makeSystem()
     const res = await app.request('/api/v1/mcp/servers', {
@@ -723,6 +816,56 @@ describe('M1 API', () => {
       body: JSON.stringify({ request_id: 'r1', allow: true }),
     })
     expect(res.status).toBe(404)
+  })
+
+  // ─── Session summarize / revert / unrevert ───
+
+  it('summarize/revert/unrevert endpoints proxy to OpenCode', async () => {
+    vi.stubEnv('AUTH_DEV_JWT_SUB', 'true')
+    vi.stubEnv('OPENCODE_BASE_URL', 'http://opencode.local')
+    vi.stubEnv('OPENCODE_DIRECTORY', '/tmp/workspace')
+    const fetchMock = mockOcFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { app } = makeSystem()
+    const create = await app.request('/api/v1/sessions', {
+      method: 'POST',
+      headers: { ...hdr('turn-user'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'turn ops' }),
+    })
+    expect(create.status).toBe(201)
+
+    const summarize = await app.request('/api/v1/sessions/oc-s1/summarize', {
+      method: 'POST',
+      headers: hdr('turn-user'),
+    })
+    expect(summarize.status).toBe(200)
+    const summarizeBody = (await summarize.json()) as { ok: boolean; session_id: string }
+    expect(summarizeBody.ok).toBe(true)
+    expect(summarizeBody.session_id).toBe('oc-s1')
+
+    const revert = await app.request('/api/v1/sessions/oc-s1/messages/revert', {
+      method: 'POST',
+      headers: hdr('turn-user'),
+    })
+    expect(revert.status).toBe(200)
+    const revertBody = (await revert.json()) as { ok: boolean; result: { action: string } }
+    expect(revertBody.ok).toBe(true)
+    expect(revertBody.result.action).toBe('revert')
+
+    const unrevert = await app.request('/api/v1/sessions/oc-s1/messages/unrevert', {
+      method: 'POST',
+      headers: hdr('turn-user'),
+    })
+    expect(unrevert.status).toBe(200)
+    const unrevertBody = (await unrevert.json()) as { ok: boolean; result: { action: string } }
+    expect(unrevertBody.ok).toBe(true)
+    expect(unrevertBody.result.action).toBe('unrevert')
+
+    const calledUrls = fetchMock.mock.calls.map((call) => String(call[0]))
+    expect(calledUrls.some((u) => u.endsWith('/session/oc-s1/summarize'))).toBe(true)
+    expect(calledUrls.some((u) => u.endsWith('/session/oc-s1/message/revert'))).toBe(true)
+    expect(calledUrls.some((u) => u.endsWith('/session/oc-s1/message/unrevert'))).toBe(true)
   })
 })
 

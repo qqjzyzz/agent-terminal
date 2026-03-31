@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   OpencodeCircuitOpenError,
   opencodeJson,
+  opencodeRevertMessage,
   opencodeReloadSkills,
   opencodeResilientFetch,
+  opencodeSummarize,
+  opencodeUnrevertMessage,
   readOpencodeConfig,
   resetOpencodeResilienceState,
 } from './opencode-client.js'
@@ -129,5 +132,45 @@ describe('opencode-client resilience', () => {
     expect(resolved!.baseUrl).toBe('http://opencode.local/opencode')
     expect(resolved!.modelRoute).toBe('opencode')
     expect(resolved!.auth).toEqual({ user: 'oc-user', pass: 'oc-pass' })
+  })
+
+  it('opencodeSummarize POSTs summarize endpoint', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await opencodeSummarize(cfg, 'sess-1')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toContain('/session/sess-1/summarize')
+    expect(init.method).toBe('POST')
+  })
+
+  it('opencodeRevertMessage POSTs revert endpoint', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const out = await opencodeRevertMessage(cfg, 'sess-1')
+    expect(out).toEqual({ ok: true })
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toContain('/session/sess-1/message/revert')
+    expect(init.method).toBe('POST')
+  })
+
+  it('opencodeUnrevertMessage POSTs unrevert endpoint', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const out = await opencodeUnrevertMessage(cfg, 'sess-1')
+    expect(out).toEqual({ ok: true })
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toContain('/session/sess-1/message/unrevert')
+    expect(init.method).toBe('POST')
   })
 })

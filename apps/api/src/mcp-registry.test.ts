@@ -62,6 +62,19 @@ describe('McpRegistry', () => {
     expect(reg.list('u1')).toHaveLength(1)
   })
 
+  it('adds stdio server config', () => {
+    const reg = new McpRegistry()
+    const row = reg.add('u1', 'amap-maps', {
+      command: 'npx',
+      args: ['-y', '@amap/amap-maps-mcp-server'],
+      env: { AMAP_MAPS_API_KEY: 'test-key' },
+    })
+    expect(row.transport).toBe('stdio')
+    expect(row.command).toBe('npx')
+    expect(row.args).toEqual(['-y', '@amap/amap-maps-mcp-server'])
+    expect(row.env).toEqual({ AMAP_MAPS_API_KEY: 'test-key' })
+  })
+
   it('list returns a copy — mutations do not affect registry', () => {
     const reg = new McpRegistry()
     reg.add('u1', 'a', 'http://a')

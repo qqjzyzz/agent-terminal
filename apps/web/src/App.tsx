@@ -1060,6 +1060,7 @@ export function App() {
           </div>
           <div className="at-status-chip">{status || '系统就绪，开始你的下一步任务。'}</div>
         </header>
+        {/* 会话摘要/回退/恢复按钮暂时隐藏
         {activeId && (
           <div className="at-top-actions">
             <button type="button" className="at-btn at-btn--sm" disabled={actionBusy} onClick={() => void summarizeSession()}>
@@ -1073,6 +1074,7 @@ export function App() {
             </button>
           </div>
         )}
+        */}
         <div className="at-thread">
           <div className="at-thread-inner">
             {!activeId && (

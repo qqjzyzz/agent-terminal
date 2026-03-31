@@ -53,4 +53,55 @@ describe('MarketplaceClient', () => {
     expect(out.meta.http_status).toBe(502)
     expect(out.meta.error).toBe('upstream_http_502')
   })
+
+  it('uses Smithery CLI search when base URL is smithery.ai', async () => {
+    const runner = vi.fn(async () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        skills: [
+          {
+            slug: 'frontend-design',
+            namespace: 'jarredkenny',
+            displayName: 'frontend-design',
+            description: 'Create distinctive UIs.',
+            qualifiedName: 'jarredkenny/frontend-design',
+            stars: 4,
+          },
+        ],
+      }),
+    }))
+
+    const c = new MarketplaceClient('https://smithery.ai', runner)
+    const out = await c.search('frontend', 10)
+
+    expect(runner).toHaveBeenCalled()
+    expect(out.meta.contacted).toBe(true)
+    expect(out.meta.error).toBeNull()
+    expect(out.results).toHaveLength(1)
+    expect(out.results[0]).toMatchObject({
+      slug: 'frontend-design',
+      owner: 'jarredkenny',
+      name: 'frontend-design',
+      source_repo: 'jarredkenny/frontend-design',
+      total_installs: 4,
+    })
+  })
+
+  it('uses Smithery CLI view for skill detail when base URL is smithery.ai', async () => {
+    const runner = vi.fn(async () => ({
+      code: 0,
+      stderr: '',
+      stdout: '---\nname: frontend-design\n---\n\nhello',
+    }))
+
+    const c = new MarketplaceClient('https://smithery.ai', runner)
+    const detail = await c.getSkillDetail('jarredkenny', 'frontend-design')
+
+    expect(runner).toHaveBeenCalled()
+    expect(detail).not.toBeNull()
+    expect(detail?.owner).toBe('jarredkenny')
+    expect(detail?.slug).toBe('frontend-design')
+    expect(detail?.skill_md_raw).toContain('name: frontend-design')
+  })
 })
